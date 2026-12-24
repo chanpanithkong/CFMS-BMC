@@ -55,191 +55,191 @@ interface NavGroup {
 
 const PRIMARY_WORKSPACES: { label: string; href: string; icon: React.ComponentType<{ className?: string }>; module?: string }[] = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
-  { label: "Quick Sale POS", href: "/ord/workspace", icon: ShoppingCart, module: "ORD" },
-  { label: "Expediter & KDS", href: "/kds/workspace", icon: ChefHat, module: "KDS" },
-  { label: "Split & Settle", href: "/bil/workspace", icon: Receipt, module: "BIL" },
-  { label: "Close Register", href: "/fin/workspace", icon: Wallet, module: "FIN" },
-  { label: "Replenishment", href: "/inv/workspace", icon: Package, module: "INV" },
-  { label: "Pickup Board", href: "/pickup-board", icon: ShoppingBag },
-  { label: "Reports & GL", href: "/reports", icon: FileBarChart2, module: "RPT" },
-  { label: "Settings & RBAC", href: "/settings", icon: Settings, module: "IAM" },
+  { label: "Point of Sale", href: "/ord/workspace", icon: ShoppingCart, module: "ORD" },
+  { label: "Kitchen & Bar Display", href: "/kds/workspace", icon: ChefHat, module: "KDS" },
+  { label: "Billing & Split", href: "/bil/workspace", icon: Receipt, module: "BIL" },
+  { label: "Register & Shifts", href: "/fin/workspace", icon: Wallet, module: "FIN" },
+  { label: "Stock & Purchasing", href: "/inv/workspace", icon: Package, module: "INV" },
+  { label: "Pickup Display", href: "/pickup-board", icon: ShoppingBag },
+  { label: "Reports & Accounting", href: "/reports", icon: FileBarChart2, module: "RPT" },
+  { label: "Settings & Access", href: "/settings", icon: Settings, module: "IAM" },
 ];
 
 const MODULE_GROUPS: NavGroup[] = [
   {
-    title: "M01 Outlet Admin",
+    title: "Outlets & Staff",
     icon: Building2,
     module: "IAM",
     items: [
       { label: "Outlets", href: "/iam/outlets", module: "IAM" },
-      { label: "Terminals", href: "/iam/terminals", module: "IAM" },
-      { label: "Users", href: "/iam/users", module: "IAM" },
-      { label: "Grants", href: "/iam/grants", module: "IAM" },
+      { label: "POS Terminals", href: "/iam/terminals", module: "IAM" },
+      { label: "Staff Accounts", href: "/iam/users", module: "IAM" },
+      { label: "Role Assignments", href: "/iam/grants", module: "IAM" },
     ],
   },
   {
-    title: "M02 Menu & Modifiers",
+    title: "Menu & Modifiers",
     icon: Coffee,
     module: "MNU",
     items: [
       { label: "Menu Items", href: "/mnu/menu-items", module: "MNU" },
-      { label: "Variants", href: "/mnu/variants", module: "MNU" },
+      { label: "Sizes & Barcodes", href: "/mnu/variants", module: "MNU" },
       { label: "Modifier Groups", href: "/mnu/modifier-groups", module: "MNU" },
-      { label: "Options", href: "/mnu/options", module: "MNU" },
+      { label: "Modifier Options", href: "/mnu/options", module: "MNU" },
     ],
   },
   {
-    title: "M03 Prices & Deals",
+    title: "Pricing & Promotions",
     icon: CreditCard,
     module: "PRC",
     items: [
       { label: "Price Books", href: "/prc/price-books", module: "PRC" },
-      { label: "Offers", href: "/prc/offers", module: "PRC" },
-      { label: "Charges", href: "/prc/charges", module: "PRC" },
-      { label: "Overrides", href: "/prc/overrides", module: "PRC" },
+      { label: "Promotions", href: "/prc/offers", module: "PRC" },
+      { label: "Taxes & Service Charges", href: "/prc/charges", module: "PRC" },
+      { label: "Discounts & Comps", href: "/prc/overrides", module: "PRC" },
     ],
   },
   {
-    title: "M04 Tables & Floor",
+    title: "Floor & Tables",
     icon: UtensilsCrossed,
     module: "FLR",
     items: [
-      { label: "Areas", href: "/flr/areas", module: "FLR" },
+      { label: "Dining Areas", href: "/flr/areas", module: "FLR" },
       { label: "Dining Tables", href: "/flr/dining-tables", module: "FLR" },
       { label: "Table Sessions", href: "/flr/table-sessions", module: "FLR" },
-      { label: "Seat Allocations", href: "/flr/seat-allocations", module: "FLR" },
+      { label: "Seat Assignments", href: "/flr/seat-allocations", module: "FLR" },
     ],
   },
   {
-    title: "M05 Order Entry",
+    title: "Orders & Service",
     icon: ShoppingCart,
     module: "ORD",
     items: [
       { label: "Orders", href: "/ord/orders", module: "ORD" },
-      { label: "Order Lines", href: "/ord/order-lines", module: "ORD" },
-      { label: "Line Options", href: "/ord/line-options", module: "ORD" },
-      { label: "Handoffs", href: "/ord/handoffs", module: "ORD" },
+      { label: "Order Items", href: "/ord/order-lines", module: "ORD" },
+      { label: "Item Modifiers", href: "/ord/line-options", module: "ORD" },
+      { label: "Order Handoffs", href: "/ord/handoffs", module: "ORD" },
     ],
   },
   {
-    title: "M06 Kitchen & Bar KDS",
+    title: "Kitchen & Bar",
     icon: ChefHat,
     module: "KDS",
     items: [
-      { label: "Stations", href: "/kds/stations", module: "KDS" },
-      { label: "Tickets", href: "/kds/tickets", module: "KDS" },
+      { label: "Prep Stations", href: "/kds/stations", module: "KDS" },
+      { label: "Station Tickets", href: "/kds/tickets", module: "KDS" },
       { label: "Ticket Items", href: "/kds/ticket-items", module: "KDS" },
-      { label: "Remakes", href: "/kds/remakes", module: "KDS" },
+      { label: "Remake Log", href: "/kds/remakes", module: "KDS" },
     ],
   },
   {
-    title: "M07 Checks & Receipts",
+    title: "Billing & Receipts",
     icon: Receipt,
     module: "BIL",
     items: [
-      { label: "Checks", href: "/bil/checks", module: "BIL" },
-      { label: "Check Lines", href: "/bil/check-lines", module: "BIL" },
-      { label: "Splits", href: "/bil/splits", module: "BIL" },
+      { label: "Guest Checks", href: "/bil/checks", module: "BIL" },
+      { label: "Check Line Items", href: "/bil/check-lines", module: "BIL" },
+      { label: "Bill Splits", href: "/bil/splits", module: "BIL" },
       { label: "Receipts", href: "/bil/receipts", module: "BIL" },
     ],
   },
   {
-    title: "M08 Payments & Refunds",
+    title: "Payments & Currency",
     icon: Wallet,
     module: "PAY",
     items: [
-      { label: "Tenders", href: "/pay/tenders", module: "PAY" },
-      { label: "Payment Events", href: "/pay/payment-events", module: "PAY" },
+      { label: "Payments", href: "/pay/tenders", module: "PAY" },
+      { label: "KHQR Transactions", href: "/pay/payment-events", module: "PAY" },
       { label: "Refunds", href: "/pay/refunds", module: "PAY" },
-      { label: "FX Rates", href: "/pay/fx-rates", module: "PAY" },
+      { label: "Exchange Rates", href: "/pay/fx-rates", module: "PAY" },
     ],
   },
   {
-    title: "M09 Recipes & Batches",
+    title: "Recipes & Prep",
     icon: FlaskConical,
     module: "REC",
     items: [
       { label: "Recipes", href: "/rec/recipes", module: "REC" },
-      { label: "Components", href: "/rec/components", module: "REC" },
-      { label: "Prep Batches", href: "/rec/prep-batches", module: "REC" },
-      { label: "Usage Events", href: "/rec/usage-events", module: "REC" },
+      { label: "Recipe Ingredients", href: "/rec/components", module: "REC" },
+      { label: "Batch Preparation", href: "/rec/prep-batches", module: "REC" },
+      { label: "Ingredient Usage", href: "/rec/usage-events", module: "REC" },
     ],
   },
   {
-    title: "M10 Ingredients & Stock",
+    title: "Inventory & Stock",
     icon: Package,
     module: "INV",
     items: [
       { label: "Ingredients", href: "/inv/ingredients", module: "INV" },
-      { label: "Lots", href: "/inv/lots", module: "INV" },
-      { label: "Movements", href: "/inv/movements", module: "INV" },
-      { label: "Locations", href: "/inv/locations", module: "INV" },
+      { label: "Stock Batches", href: "/inv/lots", module: "INV" },
+      { label: "Stock Movements", href: "/inv/movements", module: "INV" },
+      { label: "Storage Locations", href: "/inv/locations", module: "INV" },
     ],
   },
   {
-    title: "M11 Purchasing & Transfers",
+    title: "Purchasing & Transfers",
     icon: ShoppingBag,
     module: "PUR",
     items: [
       { label: "Suppliers", href: "/pur/suppliers", module: "PUR" },
       { label: "Purchase Orders", href: "/pur/purchase-orders", module: "PUR" },
       { label: "Goods Receipts", href: "/pur/goods-receipts", module: "PUR" },
-      { label: "Transfers", href: "/pur/transfers", module: "PUR" },
+      { label: "Stock Transfers", href: "/pur/transfers", module: "PUR" },
     ],
   },
   {
-    title: "M12 Waste & Counts",
+    title: "Waste & Stock Counts",
     icon: Scale,
     module: "CNT",
     items: [
-      { label: "Waste", href: "/cnt/waste", module: "CNT" },
-      { label: "Counts", href: "/cnt/counts", module: "CNT" },
-      { label: "Count Lines", href: "/cnt/count-lines", module: "CNT" },
-      { label: "Adjustments", href: "/cnt/adjustments", module: "CNT" },
+      { label: "Waste & Spoilage", href: "/cnt/waste", module: "CNT" },
+      { label: "Stock Counts", href: "/cnt/counts", module: "CNT" },
+      { label: "Count Entries", href: "/cnt/count-lines", module: "CNT" },
+      { label: "Stock Adjustments", href: "/cnt/adjustments", module: "CNT" },
     ],
   },
   {
-    title: "M13 Customers & Loyalty",
+    title: "Customers & Loyalty",
     icon: Users,
     module: "CRM",
     items: [
       { label: "Customers", href: "/crm/customers", module: "CRM" },
-      { label: "Loyalty Rules", href: "/crm/loyalty-rules", module: "CRM" },
-      { label: "Point Events", href: "/crm/point-events", module: "CRM" },
-      { label: "Consents", href: "/crm/consents", module: "CRM" },
+      { label: "Loyalty Program", href: "/crm/loyalty-rules", module: "CRM" },
+      { label: "Points History", href: "/crm/point-events", module: "CRM" },
+      { label: "Notification Preferences", href: "/crm/consents", module: "CRM" },
     ],
   },
   {
-    title: "M14 Pickup & Delivery",
+    title: "Pickup & Delivery",
     icon: Truck,
     module: "DLV",
     items: [
-      { label: "Channel Orders", href: "/dlv/channel-orders", module: "DLV" },
+      { label: "Delivery Orders", href: "/dlv/channel-orders", module: "DLV" },
       { label: "Pickup Queue", href: "/dlv/pickup-queue", module: "DLV" },
-      { label: "Dispatches", href: "/dlv/dispatches", module: "DLV" },
+      { label: "Courier Dispatches", href: "/dlv/dispatches", module: "DLV" },
       { label: "Partner Settlements", href: "/dlv/partner-settlements", module: "DLV" },
     ],
   },
   {
-    title: "M15 Shift & Accounting",
+    title: "Cashier & Accounting",
     icon: Wallet,
     module: "FIN",
     items: [
-      { label: "Shifts", href: "/fin/shifts", module: "FIN" },
-      { label: "Cash Entries", href: "/fin/cash-entries", module: "FIN" },
-      { label: "Closings", href: "/fin/closings", module: "FIN" },
-      { label: "Journals", href: "/fin/journals", module: "FIN" },
+      { label: "Register Shifts", href: "/fin/shifts", module: "FIN" },
+      { label: "Cash Movements", href: "/fin/cash-entries", module: "FIN" },
+      { label: "Shift Closings", href: "/fin/closings", module: "FIN" },
+      { label: "Journal Entries", href: "/fin/journals", module: "FIN" },
     ],
   },
   {
-    title: "M16 Reporting & Audit",
+    title: "Reports & Audit",
     icon: ShieldCheck,
     module: "RPT",
     items: [
-      { label: "Report Runs", href: "/rpt/report-runs", module: "RPT" },
-      { label: "Audit Events", href: "/rpt/audit-events", module: "RPT" },
-      { label: "Imports", href: "/rpt/imports", module: "RPT" },
-      { label: "Device Jobs", href: "/rpt/device-jobs", module: "RPT" },
+      { label: "Report Snapshots", href: "/rpt/report-runs", module: "RPT" },
+      { label: "Audit Log", href: "/rpt/audit-events", module: "RPT" },
+      { label: "Bulk Imports", href: "/rpt/imports", module: "RPT" },
+      { label: "Print Queue", href: "/rpt/device-jobs", module: "RPT" },
     ],
   },
 ];
@@ -271,9 +271,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({
-    "M02 Menu & Modifiers": true,
-    "M04 Tables & Floor": true,
-    "M05 Order Entry": true,
+    "Menu & Modifiers": true,
+    "Floor & Tables": true,
+    "Orders & Service": true,
   });
 
   // Header Popovers
@@ -386,10 +386,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
           <div className="min-w-0">
             <p className="khmer-safe truncate text-sm font-bold text-foreground">
-              {locale === "km" && tenant?.name_km ? tenant.name_km : "ICT BMC F&B POS"}
+              {locale === "km" && tenant?.name_km ? tenant.name_km : tenant?.name || "ICT BMC Café & Bistro"}
             </p>
-            <p className="truncate text-[11px] font-medium text-muted-foreground">
-              ICTBMC-FBPOS-SRS-v1.0
+            <p className="khmer-safe truncate text-[11px] font-medium text-muted-foreground">
+              {tr("Café & Restaurant Suite")}
             </p>
           </div>
         </div>
@@ -425,7 +425,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
           <div>
             <p className="khmer-safe mb-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              {tr("16 SRS Modules")}
+              {tr("Back Office & Management")}
             </p>
             <div className="space-y-1">
               {visibleGroups.map((group) => {
@@ -904,12 +904,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </Modal>
 
-      {/* SEC-10 Unattended Terminal Lock Modal */}
+      {/* Unattended Terminal Lock Modal */}
       <Modal
         open={idleLocked}
         onClose={() => {}}
-        title="Terminal Locked (SEC-10)"
-        subtitle="Re-enter your password to resume active register session without losing server-side checks"
+        title="Terminal Locked"
+        subtitle="Re-enter your password to resume your active register session"
       >
         <form
           onSubmit={async (e) => {

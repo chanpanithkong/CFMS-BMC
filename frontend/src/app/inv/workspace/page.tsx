@@ -121,8 +121,8 @@ export default function ReplenishmentWorkspacePage() {
     <div className="space-y-6">
       <PageHeader
         icon={Package}
-        title="Ingredient Replenishment & FEFO Stock Workspace"
-        subtitle="Reorder alerts (FR-082), pack-to-base-unit Goods Receipts (FR-081 / FR-093), and HID barcode scanning"
+        title="Stock & Purchasing"
+        subtitle="Monitor outlet ingredient balances, issue purchase orders, and receive supplier deliveries"
         badge={
           <Badge tone="neutral">
             <Barcode className="mr-1 h-3.5 w-3.5" />
@@ -266,7 +266,7 @@ export default function ReplenishmentWorkspacePage() {
       <Modal open={poModal} onClose={() => setPoModal(false)} title="Create & Authorize Purchase Order">
         <form onSubmit={handleCreateAndApprovePo} className="space-y-4">
           <div>
-            <FieldLabel required>Approved Supplier (FR-089)</FieldLabel>
+            <FieldLabel required>Supplier</FieldLabel>
             <Select
               value={supplierId}
               onChange={setSupplierId}
@@ -303,10 +303,10 @@ export default function ReplenishmentWorkspacePage() {
         </form>
       </Modal>
 
-      <Modal open={Boolean(grnPo)} onClose={() => setGrnPo(null)} title="Post Goods Receipt (FR-093 / FR-094)">
+      <Modal open={Boolean(grnPo)} onClose={() => setGrnPo(null)} title="Receive Supplier Delivery">
         <form onSubmit={handlePostGrn} className="space-y-4">
           <div>
-            <FieldLabel required>Unique Supplier Delivery Note Reference</FieldLabel>
+            <FieldLabel required>Delivery Note / Invoice Reference</FieldLabel>
             <Input
               value={supplierRef}
               onChange={(e) => setSupplierRef(e.target.value)}

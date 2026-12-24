@@ -18,8 +18,8 @@ const notoKhmer = Noto_Sans_Khmer({
 });
 
 export const metadata: Metadata = {
-  title: "ICT BMC Café & F&B POS (CFMS-BMC)",
-  description: "Enterprise Café POS & Food & Beverage Platform — ICTBMC-FBPOS-SRS-2026-001",
+  title: "ICT BMC Café & F&B POS",
+  description: "Multi-Outlet Café, Bistro & Food Service Operations Platform",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

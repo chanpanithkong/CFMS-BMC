@@ -195,8 +195,8 @@ export function RbacMatrixPanel() {
       {/* View 1: Cross-Role Matrix Grid */}
       {view === "matrix" ? (
         <Section
-          title="16-Module × 12-Role Capability Comparison Grid"
-          description="Click any role column header or cell to open it in the Inline Role Editor"
+          title="Role & Permission Comparison Matrix"
+          description="Click any role header or permission badge to customize capabilities in the Role Editor"
           flush
         >
           <div className="overflow-x-auto">
@@ -235,7 +235,6 @@ export function RbacMatrixPanel() {
                     {mods.map((m) => (
                       <tr key={m.code} className="hover:bg-muted/30">
                         <td className="sticky left-0 z-10 bg-card px-4 py-2.5 font-medium text-foreground">
-                          <span className="mr-1.5 font-mono text-[11px] font-bold text-primary">{m.srs_id}</span>
                           <span className="khmer-safe">{tr(m.name)}</span>
                         </td>
                         {roles.map((r) => {
@@ -299,7 +298,7 @@ export function RbacMatrixPanel() {
           </div>
 
           <Section
-            title={`Editing Role: ${selectedRole}`}
+            title={`Customize Role: ${roles.find((r) => r.code === selectedRole)?.name || selectedRole}`}
             description="Toggle individual capability flags or apply row presets"
             flush
             className="lg:col-span-9"
@@ -332,7 +331,6 @@ export function RbacMatrixPanel() {
                     return (
                       <tr key={m.code} className="hover:bg-muted/30">
                         <td className="px-4 py-2.5 font-semibold text-foreground">
-                          <span className="mr-1.5 font-mono text-primary">{m.code}</span>
                           <span className="khmer-safe">{tr(m.name)}</span>
                         </td>
                         {actions.map((act) => {

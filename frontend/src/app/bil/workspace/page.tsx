@@ -54,7 +54,7 @@ export default function SplitAndSettleWorkspacePage() {
         body: JSON.stringify({ split_method: "equal", parts: Number(splitParts) || 2 }),
       });
       const shares = (res?.data?.children || []).map((c: any) => formatUSD(c.total)).join(", ");
-      setBanner({ tone: "success", text: `Split committed with exact minor-unit conservation: ${shares}` });
+      setBanner({ tone: "success", text: `Bill split into ${res?.data?.children?.length || splitParts} checks: ${shares}` });
       await loadChecks();
       await inspectCheck(selectedCheck.id);
     } catch (err: any) {
@@ -109,8 +109,8 @@ export default function SplitAndSettleWorkspacePage() {
     <div className="space-y-6">
       <PageHeader
         icon={Receipt}
-        title="Split & Settle Billing Workspace"
-        subtitle="Exact minor-unit bill splitting ($10 / 3 = $3.33 + $3.33 + $3.34), dual-currency tenders, and final receipt reprints"
+        title="Billing, Split & Settlement"
+        subtitle="Split open guest checks, collect dual-currency USD or KHR payments, and reprint receipts"
         action={
           <Button variant="outline" size="sm" onClick={loadChecks}>
             <RefreshCw className="h-3.5 w-3.5" />
@@ -210,7 +210,7 @@ export default function SplitAndSettleWorkspacePage() {
               {selectedCheck.status === "open" && Number(selectedCheck.paid_total) === 0 ? (
                 <div className="rounded-xl border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
-                    {tr("Equal Split (FR-058 / FR-059)")}
+                    {tr("Split Bill Equally")}
                   </p>
                   <div className="flex items-center gap-2">
                     <div className="w-32">

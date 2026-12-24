@@ -8,14 +8,14 @@ import { Badge, Button, FieldLabel, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 
 const DEMO_ROLES = [
-  { label: "Admin (All Outlets)", login: "admin" },
-  { label: "Cashier (Chan Lina)", login: "cashier" },
-  { label: "Server (Vannak)", login: "server" },
-  { label: "Barista (KDS)", login: "barista" },
-  { label: "Supervisor (Approvals)", login: "supervisor" },
-  { label: "Finance Officer", login: "finance" },
-  { label: "Stock Controller", login: "stock" },
-  { label: "Business Auditor", login: "auditor" },
+  { label: "Administrator", login: "admin" },
+  { label: "Cashier", login: "cashier" },
+  { label: "Server", login: "server" },
+  { label: "Barista", login: "barista" },
+  { label: "Supervisor", login: "supervisor" },
+  { label: "Finance", login: "finance" },
+  { label: "Inventory", login: "stock" },
+  { label: "Auditor", login: "auditor" },
 ];
 
 export default function LoginPage() {
@@ -73,7 +73,7 @@ export default function LoginPage() {
               </div>
               <div>
                 <h1 className="khmer-safe text-lg font-bold text-foreground">{tr("ICT BMC Café & F&B POS")}</h1>
-                <p className="text-xs text-muted-foreground">ICTBMC-FBPOS-SRS-2026-001</p>
+                <p className="khmer-safe text-xs text-muted-foreground">{tr("Multi-Outlet Café & Restaurant Operations")}</p>
               </div>
             </div>
             <div className="inline-flex rounded-full border border-border bg-card p-0.5 text-xs font-semibold">
@@ -151,7 +151,7 @@ export default function LoginPage() {
           {!challengeToken ? (
             <div className="border-t border-border pt-4">
               <p className="khmer-safe mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                {tr("Quick Role Switch (Demo Password: Admin@2026!)")}
+                {tr("Quick Staff Profile Select")}
               </p>
               <div className="flex flex-wrap gap-1.5">
                 {DEMO_ROLES.map((r) => (

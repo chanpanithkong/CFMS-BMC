@@ -107,10 +107,10 @@ export default function SettingsWorkspacePage() {
     fd.append("file", file);
     try {
       await apiFetch("/attachments", { method: "POST", body: fd });
-      setBanner({ tone: "success", text: `Verified magic bytes and stored '${file.name}' in private storage.` });
+      setBanner({ tone: "success", text: `Uploaded '${file.name}' to secure document storage.` });
       await loadSettings();
     } catch (err: any) {
-      setBanner({ tone: "danger", text: err?.message || "Upload rejected by magic-byte validator" });
+      setBanner({ tone: "danger", text: err?.message || "File upload failed verification" });
     } finally {
       e.target.value = "";
     }
@@ -124,12 +124,12 @@ export default function SettingsWorkspacePage() {
   };
 
   const tabs: { id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }[] = [
-    { id: "profile", label: "Merchant & Currency", icon: Building2 },
-    { id: "users", label: "Users & Accounts", icon: Users, count: users.length },
-    { id: "outlets", label: "Outlets & Charges", icon: Settings, count: outlets.length },
-    { id: "rbac", label: "RBAC Matrix", icon: Shield, count: 12 },
-    { id: "system", label: "System & Backup", icon: HardDrive, count: health?.backups?.length || 0 },
-    { id: "audit", label: "Audit Trail", icon: FileCheck2, count: audits.length },
+    { id: "profile", label: "Company & Currency", icon: Building2 },
+    { id: "users", label: "Staff Accounts", icon: Users, count: users.length },
+    { id: "outlets", label: "Outlets & Taxes", icon: Settings, count: outlets.length },
+    { id: "rbac", label: "Roles & Permissions", icon: Shield, count: 12 },
+    { id: "system", label: "System & Backups", icon: HardDrive, count: health?.backups?.length || 0 },
+    { id: "audit", label: "Audit Log", icon: FileCheck2, count: audits.length },
   ];
 
   const filteredUsers = users.filter((u) => {
@@ -142,8 +142,8 @@ export default function SettingsWorkspacePage() {
     <div className="space-y-6">
       <PageHeader
         icon={Settings}
-        title="Enterprise Administration & Governance"
-        subtitle="Merchant dual-currency settings, 12-role × 16-module RBAC Matrix, MinIO & pg_backup health, and immutable audit trail"
+        title="Settings & Access Control"
+        subtitle="Manage company details, dual-currency exchange rates, outlet configurations, staff permissions, backups, and security logs"
       />
 
       {/* Top 4-Card KPI Strip */}
@@ -151,28 +151,28 @@ export default function SettingsWorkspacePage() {
         <StatCard
           label="Active Outlets"
           value={outlets.length}
-          subvalue={`Cutoff ${profile.trading_cutoff || "04:00"} (${profile.default_zone || "Asia/Phnom_Penh"})`}
+          subvalue={`Trading cutoff ${profile.trading_cutoff || "04:00"}`}
           icon={Building2}
           tone="primary"
         />
         <StatCard
-          label="Enrolled Staff"
+          label="Staff Accounts"
           value={users.length}
-          subvalue="Individual accountable logins"
+          subvalue="Individual staff sign-ins"
           icon={Users}
           tone="info"
         />
         <StatCard
-          label="RBAC Roles / Codes"
-          value="12 / 224"
-          subvalue="16 SRS modules governed"
+          label="Access Roles"
+          value="12"
+          subvalue="Granular role permissions"
           icon={Shield}
           tone="success"
         />
         <StatCard
-          label="Backup & Storage"
-          value={health?.integrations?.PG_BACKUP?.online ? "HEALTHY" : "READY"}
-          subvalue={`${health?.backups?.length || 0} .dump.gz archive(s)`}
+          label="Backup Status"
+          value={health?.integrations?.PG_BACKUP?.online ? "Protected" : "Ready"}
+          subvalue={`${health?.backups?.length || 0} saved backup(s)`}
           icon={Database}
           tone="success"
         />
@@ -314,8 +314,8 @@ export default function SettingsWorkspacePage() {
               <PillToggle
                 checked={Boolean(profile.require_admin_2fa)}
                 onChange={(v) => setProfile({ ...profile, require_admin_2fa: v })}
-                label="Enforce 2FA for Privileged Administration (FR-006 / SEC-09)"
-                description="Require TOTP verification before permitting IAM and RBAC policy changes"
+                label="Require Two-Factor Authentication for Administrators"
+                description="Administrators must verify a 6-digit authenticator code before changing security policies or permissions"
               />
 
               <div className="flex justify-end pt-2">
@@ -382,7 +382,7 @@ export default function SettingsWorkspacePage() {
       {/* Tab 3: Outlets & Charges */}
       {tab === "outlets" ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-          <Section title="Outlets & Trading Cutoffs (FR-001)" flush>
+          <Section title="Outlets & Trading Hours" flush>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead>
@@ -410,7 +410,7 @@ export default function SettingsWorkspacePage() {
             </div>
           </Section>
 
-          <Section title="Configured Service Charges & Taxes (FR-023 / FR-024)" flush>
+          <Section title="Service Charges & Taxes" flush>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead>
@@ -424,7 +424,7 @@ export default function SettingsWorkspacePage() {
                 </thead>
                 <tbody className="divide-y divide-border">
                   {charges.length === 0 ? (
-                    <TableEmpty message="Zero tax/service baseline active (configure via /prc/charges)" colSpan={5} />
+                    <TableEmpty message="No service charges or taxes configured yet" colSpan={5} />
                   ) : (
                     charges.map((c) => (
                       <tr key={c.id} className="hover:bg-muted/40">
@@ -456,40 +456,54 @@ export default function SettingsWorkspacePage() {
       {tab === "system" ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Section
-            title="Infrastructure & pg_backup Sidecar Health"
-            description="Daily compressed pg_dump.gz sidecar (14-day retention) + logical export"
+            title="System Status & Database Backups"
+            description="Automated daily compressed database backups (14-day retention) and on-demand data export"
             actions={
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => downloadFile("/system/backup/export", "cfms_bmc_logical_backup.json")}
+                onClick={() => downloadFile("/system/backup/export", "cfms_bmc_data_export.json")}
               >
                 <Download className="h-3.5 w-3.5" />
-                {tr("Logical JSON Backup")}
+                {tr("Export Data")}
               </Button>
             }
           >
             <div className="space-y-3 text-xs">
-              {Object.entries(health?.integrations || {}).map(([name, info]: [string, any]) => (
-                <div key={name} className="flex items-center justify-between rounded-xl border border-border p-3">
-                  <div>
-                    <p className="font-mono font-bold text-foreground">{name}</p>
-                    <p className="text-muted-foreground">
-                      {info.bucket || info.mode || (info.retention_days ? `${info.retention_days}-day retention` : "72 tables")}
-                    </p>
+              {Object.entries(health?.integrations || {}).map(([name, info]: [string, any]) => {
+                const friendlyNames: Record<string, string> = {
+                  POSTGRES: "Primary Database",
+                  MINIO: "Document & Media Storage",
+                  PG_BACKUP: "Automated Daily Backups",
+                  KHQR_ADAPTER: "KHQR Payment Gateway",
+                };
+                const friendlyDesc =
+                  name === "POSTGRES"
+                    ? "Operational & financial database active"
+                    : name === "MINIO"
+                    ? "Private encrypted bucket connected"
+                    : name === "PG_BACKUP"
+                    ? `${info.retention_days || 14}-day rolling retention active`
+                    : "Electronic payment verification active";
+                return (
+                  <div key={name} className="flex items-center justify-between rounded-xl border border-border p-3">
+                    <div>
+                      <p className="khmer-safe font-semibold text-foreground">{tr(friendlyNames[name] || name)}</p>
+                      <p className="khmer-safe text-muted-foreground">{tr(friendlyDesc)}</p>
+                    </div>
+                    <Badge tone={info.online ? "success" : "warning"} dot>
+                      {info.online ? "Online" : "Standby"}
+                    </Badge>
                   </div>
-                  <Badge tone={info.online ? "success" : "warning"} dot>
-                    {info.online ? "ONLINE" : "FALLBACK"}
-                  </Badge>
-                </div>
-              ))}
+                );
+              })}
 
               {(health?.backups || []).length > 0 ? (
                 <div className="rounded-xl border border-border bg-muted/30 p-3">
-                  <p className="khmer-safe mb-2 font-bold text-foreground">{tr("Recent /backups Archives")}:</p>
+                  <p className="khmer-safe mb-2 font-bold text-foreground">{tr("Recent Database Backups")}:</p>
                   {health.backups.map((b: any) => (
-                    <div key={b.filename} className="flex justify-between py-1 font-mono text-[11px]">
-                      <span>{b.filename}</span>
+                    <div key={b.filename} className="flex justify-between py-1 text-[11px]">
+                      <span className="font-mono text-foreground">{b.filename}</span>
                       <span className="tabular-nums text-muted-foreground">{(b.size_bytes / 1024).toFixed(1)} KB</span>
                     </div>
                   ))}
@@ -499,12 +513,12 @@ export default function SettingsWorkspacePage() {
           </Section>
 
           <Section
-            title="Private Artifact Storage & Magic-Byte Validation (SEC-004 / SEC-005)"
-            description="Accepts verified .jpg, .png, .webp, .pdf binaries and issues 15-min AWS SigV4 presigned URLs"
+            title="Company Documents & Brand Assets"
+            description="Store verified receipts, certificates, and brand files (.jpg, .png, .webp, .pdf) with secure time-limited download links"
             actions={
               <label className="khmer-safe inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90">
                 <Upload className="h-3.5 w-3.5" />
-                {tr("Upload Verified File")}
+                {tr("Upload Document")}
                 <input type="file" accept=".png,.jpg,.jpeg,.webp,.pdf" onChange={handleUploadAttachment} className="hidden" />
               </label>
             }
@@ -512,7 +526,7 @@ export default function SettingsWorkspacePage() {
             <div className="space-y-2">
               {attachments.length === 0 ? (
                 <p className="khmer-safe py-8 text-center text-xs text-muted-foreground">
-                  {tr("Upload a .png/.jpg/.pdf file to verify binary magic-byte validation and 15-minute SigV4 presigned URLs")}
+                  {tr("No documents uploaded yet. Attach logos, tax certificates, or signed vouchers.")}
                 </p>
               ) : (
                 attachments.map((att) => (
@@ -522,8 +536,8 @@ export default function SettingsWorkspacePage() {
                   >
                     <div className="min-w-0">
                       <p className="truncate font-semibold text-foreground">{att.filename}</p>
-                      <p className="font-mono text-[10px] text-muted-foreground">
-                        {att.content_type} · SHA256 {att.sha256_checksum.slice(0, 14)}...
+                      <p className="text-[11px] text-muted-foreground">
+                        {att.content_type} · {(Number(att.size_bytes || 0) / 1024).toFixed(1)} KB
                       </p>
                     </div>
                     <Button variant="outline" size="xs" onClick={() => openPresigned(att.id)}>
@@ -540,8 +554,8 @@ export default function SettingsWorkspacePage() {
       {/* Tab 6: Immutable Audit Trail */}
       {tab === "audit" ? (
         <Section
-          title="Immutable Governance & Exception Audit Trail (FR-131 / FR-132)"
-          description="Records price changes, recipe publishes, overrides, comps, voids, refunds, and sign-in events with credential redaction"
+          title="Security & Activity Audit Log"
+          description="Tamper-evident record of price changes, recipe updates, discounts, voids, refunds, and administrative actions"
           flush
         >
           <div className="overflow-x-auto">
@@ -549,26 +563,35 @@ export default function SettingsWorkspacePage() {
               <thead>
                 <tr>
                   <Th>Timestamp</Th>
-                  <Th>Actor</Th>
-                  <Th>Action Code</Th>
-                  <Th>Source Ref</Th>
-                  <Th>Evidence Snapshot</Th>
+                  <Th>Staff Member</Th>
+                  <Th>Activity</Th>
+                  <Th>Reference</Th>
+                  <Th>Summary</Th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {audits.map((ev) => (
-                  <tr key={ev.id} className="hover:bg-muted/40">
-                    <td className="tabular-nums px-4 py-2.5 text-xs">{new Date(ev.occurred_at).toLocaleString()}</td>
-                    <td className="px-4 py-2.5 font-mono text-xs font-semibold text-primary">{ev.actor_ref}</td>
-                    <td className="px-4 py-2.5">
-                      <Badge tone={statusToTone(ev.action_code)}>{ev.action_code}</Badge>
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-muted-foreground">{ev.source_ref.slice(0, 18)}</td>
-                    <td className="max-w-md truncate px-4 py-2.5 font-mono text-[11px] text-muted-foreground">
-                      {JSON.stringify(ev.before_after)}
-                    </td>
-                  </tr>
-                ))}
+                {audits.map((ev) => {
+                  const summaryEntries = Object.entries(ev.before_after || {})
+                    .filter(([k, v]) => v !== null && v !== undefined && typeof v !== "object" && !k.endsWith("_id"))
+                    .slice(0, 4);
+                  return (
+                    <tr key={ev.id} className="hover:bg-muted/40">
+                      <td className="tabular-nums px-4 py-2.5 text-xs">{new Date(ev.occurred_at).toLocaleString()}</td>
+                      <td className="px-4 py-2.5 font-mono text-xs font-semibold text-primary">{ev.actor_ref}</td>
+                      <td className="px-4 py-2.5">
+                        <Badge tone={statusToTone(ev.action_code)}>{ev.action_code.replace(/_/g, " ")}</Badge>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-muted-foreground">
+                        {ev.source_ref?.length > 16 ? `#${ev.source_ref.slice(0, 8)}` : ev.source_ref}
+                      </td>
+                      <td className="max-w-md truncate px-4 py-2.5 text-xs text-muted-foreground">
+                        {summaryEntries.length > 0
+                          ? summaryEntries.map(([k, v]) => `${k.replace(/_/g, " ")}: ${String(v)}`).join(" · ")
+                          : "Recorded"}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

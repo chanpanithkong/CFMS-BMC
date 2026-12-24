@@ -126,8 +126,8 @@ export default function CloseRegisterWorkspacePage() {
     <div className="space-y-6">
       <PageHeader
         icon={Wallet}
-        title="Register Shift & Cash Drawer Reconciliation"
-        subtitle="Separate USD and KHR drawers (LOC-03), non-cash QR exclusion (FR-124), and supervisor shortage disposition (FR-126)"
+        title="Register Shifts & Cash Drawer"
+        subtitle="Manage USD and KHR cash drawers, petty cash movements, and end-of-shift cash counts"
         action={
           <>
             <Button variant="outline" size="sm" onClick={loadShifts}>
@@ -231,7 +231,7 @@ export default function CloseRegisterWorkspacePage() {
               {selectedShift.status === "open" ? (
                 <form onSubmit={handleRecordCashEntry} className="rounded-xl border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
-                    {tr("Post Paid-In / Payout / Safe Drop (FR-123)")}
+                    {tr("Record Cash In / Payout / Safe Drop")}
                   </p>
                   <div className="grid grid-cols-3 gap-2">
                     <Select
@@ -260,7 +260,7 @@ export default function CloseRegisterWorkspacePage() {
               {selectedShift.status !== "closed" ? (
                 <form onSubmit={handleCloseShift} className="rounded-xl border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
-                    {tr("Count & Close Drawer (FR-125 / FR-126)")}
+                    {tr("End-of-Shift Cash Count")}
                   </p>
                   <div className="grid grid-cols-2 gap-3">
                     <div>

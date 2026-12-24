@@ -54,12 +54,12 @@ export interface ResourceConfig {
 }
 
 export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
-  // M01 IAM
+  // Outlets & Staff
   "iam/outlets": {
     srsScreenId: "UI-IAM-01",
     moduleCode: "IAM",
     title: "Outlets",
-    subtitle: "Assign each outlet its own trading-day cutoff, time zone, and historical receipt identity (FR-001 / FR-002)",
+    subtitle: "Manage branch locations, time zones, base currencies, and daily trading cutoffs",
     endpoint: "/outlets",
     columns: [
       { key: "code", label: "Code" },
@@ -82,8 +82,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "iam/terminals": {
     srsScreenId: "UI-IAM-02",
     moduleCode: "IAM",
-    title: "Terminals",
-    subtitle: "Pair registers and service tablets to one approved outlet and revoke retired hardware (FR-003 / FR-004)",
+    title: "POS Terminals",
+    subtitle: "Pair registers and service tablets to approved outlets and manage receipt printer profiles",
     endpoint: "/terminals",
     columns: [
       { key: "terminal_code", label: "Terminal Code" },
@@ -105,8 +105,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "iam/users": {
     srsScreenId: "UI-IAM-03",
     moduleCode: "IAM",
-    title: "Staff Users",
-    subtitle: "Enrolled individual staff accounts, discount ceilings, MFA enforcement, and immediate suspension (FR-005 / FR-006)",
+    title: "Staff Accounts",
+    subtitle: "Manage individual staff profiles, discount limits, two-factor authentication, and account status",
     endpoint: "/users",
     columns: [
       { key: "login_name", label: "Login Name" },
@@ -128,13 +128,13 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "iam/grants": {
     srsScreenId: "UI-IAM-04",
     moduleCode: "IAM",
-    title: "Outlet Role Grants",
-    subtitle: "Restrict staff duties by active outlet, role, and half-open temporary cover window (FR-007 / FR-008)",
+    title: "Role Assignments",
+    subtitle: "Assign staff roles per outlet with optional effective dates for temporary shift coverage",
     endpoint: "/grants",
     columns: [
-      { key: "role_code", label: "Role Code" },
-      { key: "user_id", label: "User ID" },
-      { key: "outlet_id", label: "Outlet ID" },
+      { key: "role_code", label: "Role" },
+      { key: "user_id", label: "Staff Member" },
+      { key: "outlet_id", label: "Outlet" },
       { key: "valid_from", label: "Valid From" },
       { key: "valid_until", label: "Valid Until" },
       { key: "active", label: "Status", isStatus: true },
@@ -148,17 +148,17 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
         type: "select",
         defaultValue: "CASH",
         options: [
-          { value: "ADM", label: "ADM — Administrator" },
-          { value: "MENU", label: "MENU — Menu Manager" },
-          { value: "WAIT", label: "WAIT — Server" },
-          { value: "CASH", label: "CASH — Cashier" },
-          { value: "COOK", label: "COOK — Station Operator" },
-          { value: "FIN", label: "FIN — Finance Officer" },
-          { value: "CHEF", label: "CHEF — Recipe Manager" },
-          { value: "STOCK", label: "STOCK — Stock Controller" },
-          { value: "BUY", label: "BUY — Purchasing Officer" },
-          { value: "LEAD", label: "LEAD — Outlet Supervisor" },
-          { value: "AUD", label: "AUD — Business Auditor" },
+          { value: "ADM", label: "Administrator" },
+          { value: "MENU", label: "Menu Manager" },
+          { value: "WAIT", label: "Server" },
+          { value: "CASH", label: "Cashier" },
+          { value: "COOK", label: "Barista / Line Cook" },
+          { value: "FIN", label: "Finance Officer" },
+          { value: "CHEF", label: "Kitchen & Recipe Manager" },
+          { value: "STOCK", label: "Inventory Controller" },
+          { value: "BUY", label: "Purchasing Officer" },
+          { value: "LEAD", label: "Shift Supervisor" },
+          { value: "AUD", label: "Business Auditor" },
         ],
       },
     ],
@@ -173,7 +173,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-MNU-01",
     moduleCode: "MNU",
     title: "Menu Items",
-    subtitle: "Publish bilingual EN/KM menu items, preparation destinations, channel schedules, and combos (FR-009 / FR-010 / FR-017 / FR-018)",
+    subtitle: "Manage bilingual English and Khmer menu offerings, categories, preparation stations, and availability",
     endpoint: "/menu-items",
     columns: [
       { key: "sku", label: "SKU" },
@@ -197,8 +197,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "mnu/variants": {
     srsScreenId: "UI-MNU-02",
     moduleCode: "MNU",
-    title: "Size Variants & Barcodes",
-    subtitle: "Resolve size-specific pricing, barcodes, availability, and linked recipes (FR-011 / FR-012)",
+    title: "Sizes & Barcodes",
+    subtitle: "Configure portion sizes, base prices, retail barcodes, and stock availability",
     endpoint: "/variants",
     columns: [
       { key: "size_code", label: "Size" },
@@ -222,7 +222,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-MNU-03",
     moduleCode: "MNU",
     title: "Modifier Groups",
-    subtitle: "Enforce minimum/maximum option counts and fast counter display order (FR-013 / FR-014)",
+    subtitle: "Define customization groups such as milk choices, sweetness levels, and required selections",
     endpoint: "/modifier-groups",
     columns: [
       { key: "group_name", label: "Group Name" },
@@ -245,7 +245,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-MNU-04",
     moduleCode: "MNU",
     title: "Modifier Options",
-    subtitle: "Carry price deltas and ingredient additions/substitutions into station preparation (FR-015 / FR-016)",
+    subtitle: "Configure add-ons, substitutions, price adjustments, and recipe ingredient changes",
     endpoint: "/options",
     columns: [
       { key: "option_code", label: "Option Code" },
@@ -269,7 +269,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-PRC-01",
     moduleCode: "PRC",
     title: "Price Books",
-    subtitle: "Resolve single effective price book by channel, outlet, and time without overlapping priorities (FR-019 / FR-020)",
+    subtitle: "Manage channel-specific pricing schedules across dine-in, takeaway, and delivery",
     endpoint: "/price-books",
     columns: [
       { key: "name", label: "Price Book" },
@@ -299,8 +299,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "prc/offers": {
     srsScreenId: "UI-PRC-02",
     moduleCode: "PRC",
-    title: "Promotional Offers",
-    subtitle: "Apply eligible promotions within half-open windows [starts_at, ends_at) and declared stacking policies (FR-021 / FR-022)",
+    title: "Promotions",
+    subtitle: "Schedule happy hours, bundle deals, and promotional discounts with clear validity dates",
     endpoint: "/offers",
     columns: [
       { key: "code", label: "Offer Code" },
@@ -324,8 +324,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "prc/charges": {
     srsScreenId: "UI-PRC-03",
     moduleCode: "PRC",
-    title: "Service Charges & Taxes",
-    subtitle: "Configure service charges on discounted base and separate inclusive vs exclusive tax (FR-023 / FR-024)",
+    title: "Taxes & Service Charges",
+    subtitle: "Configure service charges and inclusive or exclusive VAT rates",
     endpoint: "/charges",
     columns: [
       { key: "name", label: "Charge Name" },
@@ -364,8 +364,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "prc/overrides": {
     srsScreenId: "UI-PRC-04",
     moduleCode: "PRC",
-    title: "Price Overrides & Comps",
-    subtitle: "Independent supervisor approval above cashier ceiling preserving exact before/after amounts (FR-025 / FR-026 / FR-063)",
+    title: "Discounts & Comps",
+    subtitle: "Review manual line discounts, complimentary items, and supervisor approvals",
     endpoint: "/overrides",
     columns: [
       { key: "override_type", label: "Type" },
@@ -400,8 +400,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "flr/areas": {
     srsScreenId: "UI-FLR-01",
     moduleCode: "FLR",
-    title: "Dining Service Areas",
-    subtitle: "Group dining tables by outlet area and retire empty areas without losing history (FR-027 / FR-028)",
+    title: "Dining Areas",
+    subtitle: "Organize indoor rooms, terraces, and mezzanine zones within each outlet",
     endpoint: "/areas",
     columns: [
       { key: "name", label: "Area Name (EN)" },
@@ -419,8 +419,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "flr/dining-tables": {
     srsScreenId: "UI-FLR-02",
     moduleCode: "FLR",
-    title: "Dining Tables & Floor Seating",
-    subtitle: "Serialize opening table sessions across devices and warn on over-capacity parties (FR-029 / FR-030)",
+    title: "Dining Tables",
+    subtitle: "Manage floor tables, seating capacities, and active guest occupancy",
     endpoint: "/dining-tables",
     columns: [
       { key: "label", label: "Table" },
@@ -441,7 +441,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-FLR-03",
     moduleCode: "FLR",
     title: "Table Sessions",
-    subtitle: "Transfer open parties or merge compatible unpaid sessions while preserving origin references (FR-031 / FR-032)",
+    subtitle: "Track active seated parties, table transfers, and merged dining sessions",
     endpoint: "/table-sessions",
     columns: [
       { key: "doc_no", label: "Session No" },
@@ -453,8 +453,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "flr/seat-allocations": {
     srsScreenId: "UI-FLR-04",
     moduleCode: "FLR",
-    title: "Guest Seat Allocations",
-    subtitle: "Assign ordered items to individual guest seats and guard shared unallocated items (FR-033 / FR-034)",
+    title: "Seat Assignments",
+    subtitle: "Assign ordered dishes and drinks to individual seats at the table",
     endpoint: "/seat-allocations",
     columns: [
       { key: "seat_no", label: "Seat #" },
@@ -475,7 +475,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-ORD-01",
     moduleCode: "ORD",
     title: "Orders",
-    subtitle: "Dine-in, takeaway, and delivery orders with trading-day snapshots and incremental round firing (FR-035 / FR-036)",
+    subtitle: "Browse dine-in, takeaway, and delivery orders across the current outlet",
     endpoint: "/orders",
     createEndpoint: "/orders/open",
     columns: [
@@ -494,8 +494,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "ord/order-lines": {
     srsScreenId: "UI-ORD-02",
     moduleCode: "ORD",
-    title: "Order Lines",
-    subtitle: "Frozen price, route, and recipe snapshots with linked revision amendments (FR-037 / FR-038 / FR-044)",
+    title: "Order Items",
+    subtitle: "Review ordered items, quantities, unit prices, and kitchen notes",
     endpoint: "/order-lines",
     columns: [
       { key: "order_id", label: "Order ID" },
@@ -510,8 +510,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "ord/line-options": {
     srsScreenId: "UI-ORD-03",
     moduleCode: "ORD",
-    title: "Order Line Options",
-    subtitle: "Structured modifier choices persisted separately from free-text preparation notes (FR-039 / FR-040)",
+    title: "Item Modifiers",
+    subtitle: "View customizations and add-ons selected on guest order items",
     endpoint: "/line-options",
     columns: [
       { key: "preparation_text", label: "Option Label" },
@@ -523,8 +523,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "ord/handoffs": {
     srsScreenId: "UI-ORD-04",
     moduleCode: "ORD",
-    title: "Guest & Expediter Handoffs",
-    subtitle: "Verify completed vs outstanding station items and record responsible actor at release (FR-041 / FR-042)",
+    title: "Order Handoffs",
+    subtitle: "Track counter pickups and server delivery handoffs to guests",
     endpoint: "/handoffs",
     columns: [
       { key: "handoff_type", label: "Type" },
@@ -543,8 +543,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "kds/stations": {
     srsScreenId: "UI-KDS-01",
     moduleCode: "KDS",
-    title: "Preparation Stations",
-    subtitle: "Distinct Bar and Hot Kitchen destinations with fallback printer routing (FR-045 / FR-046)",
+    title: "Prep Stations",
+    subtitle: "Configure espresso bar, hot kitchen, and pastry stations with backup ticket printers",
     endpoint: "/stations",
     columns: [
       { key: "code", label: "Code" },
@@ -564,7 +564,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-KDS-02",
     moduleCode: "KDS",
     title: "Station Tickets",
-    subtitle: "Deduplicated station dispatches with queue age vs active preparation timers (FR-047 / FR-048 / FR-053)",
+    subtitle: "Monitor dispatched preparation tickets and turnaround times by station",
     endpoint: "/tickets",
     columns: [
       { key: "doc_no", label: "Ticket No" },
@@ -582,8 +582,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "kds/ticket-items": {
     srsScreenId: "UI-KDS-03",
     moduleCode: "KDS",
-    title: "Station Ticket Items",
-    subtitle: "Single preparation start and recipe issue per item revision; pre-start cancel vs post-start disposal (FR-049 / FR-050)",
+    title: "Ticket Items",
+    subtitle: "Track individual drink and dish preparation status across active station tickets",
     endpoint: "/ticket-items",
     columns: [
       { key: "attempt_key", label: "Attempt Key" },
@@ -601,8 +601,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "kds/remakes": {
     srsScreenId: "UI-KDS-04",
     moduleCode: "KDS",
-    title: "Authorized Remakes",
-    subtitle: "Link replacement items to original preparation attempt and charge inventory without guest surcharge (FR-051 / FR-052)",
+    title: "Remake Log",
+    subtitle: "Review authorized item remakes, quality reasons, and replacement tickets",
     endpoint: "/remakes",
     columns: [
       { key: "reason", label: "Reason" },
@@ -622,7 +622,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-BIL-01",
     moduleCode: "BIL",
     title: "Guest Checks",
-    subtitle: "Server-side pricing recalculations and unpaid balance closure guards (FR-055 / FR-056 / FR-064)",
+    subtitle: "View open, split, and settled guest bills with subtotals, discounts, and balances",
     endpoint: "/checks",
     columns: [
       { key: "doc_no", label: "Check No" },
@@ -641,8 +641,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "bil/check-lines": {
     srsScreenId: "UI-BIL-02",
     moduleCode: "BIL",
-    title: "Check Line Allocations",
-    subtitle: "Single allocation conservation and minor-unit discount distribution (FR-057 / FR-058)",
+    title: "Check Line Items",
+    subtitle: "Inspect itemized charges and allocated discounts across guest checks",
     endpoint: "/check-lines",
     columns: [
       { key: "check_id", label: "Check ID" },
@@ -656,7 +656,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-BIL-03",
     moduleCode: "BIL",
     title: "Bill Splits",
-    subtitle: "Split open checks by guest, item, or amount and protect settled child checks (FR-059 / FR-060)",
+    subtitle: "Track split bills across guests and manage unpaid split reversals",
     endpoint: "/splits",
     columns: [
       { key: "split_method", label: "Method" },
@@ -670,8 +670,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "bil/receipts": {
     srsScreenId: "UI-BIL-04",
     moduleCode: "BIL",
-    title: "Final Numbered Receipts",
-    subtitle: "One numbered final receipt per settled check and zero-tender duplicate reprints (FR-061 / FR-062)",
+    title: "Receipts",
+    subtitle: "Browse official numbered receipts and issue duplicate reprints",
     endpoint: "/receipts",
     columns: [
       { key: "receipt_no", label: "Receipt No" },
@@ -687,8 +687,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pay/tenders": {
     srsScreenId: "UI-PAY-01",
     moduleCode: "PAY",
-    title: "Payment Tenders",
-    subtitle: "Multi-tender check settlement separating cash received from cash applied + change (FR-065 / FR-066)",
+    title: "Payments",
+    subtitle: "View cash and electronic payments, tendered amounts, and change returned",
     endpoint: "/tenders",
     columns: [
       { key: "doc_no", label: "Tender No" },
@@ -707,8 +707,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pay/payment-events": {
     srsScreenId: "UI-PAY-02",
     moduleCode: "PAY",
-    title: "Provider Payment Callbacks",
-    subtitle: "Authenticated idempotent KHQR/PSP webhook ledger matching merchant, amount, and currency (FR-067 / FR-068)",
+    title: "KHQR Transactions",
+    subtitle: "Verify incoming KHQR and payment provider confirmations",
     endpoint: "/payment-events",
     columns: [
       { key: "provider_ref", label: "Provider Ref" },
@@ -723,8 +723,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pay/refunds": {
     srsScreenId: "UI-PAY-03",
     moduleCode: "PAY",
-    title: "Payment Refunds",
-    subtitle: "Independent refund approval capped by captured remainder without automatic stock return (FR-069 / FR-070)",
+    title: "Refunds",
+    subtitle: "Process and approve customer payment refunds against settled transactions",
     endpoint: "/refunds",
     columns: [
       { key: "doc_no", label: "Refund No" },
@@ -746,8 +746,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pay/fx-rates": {
     srsScreenId: "UI-PAY-04",
     moduleCode: "PAY",
-    title: "Foreign Exchange Rates",
-    subtitle: "Snapshot authorized USD/KHR conversion rate on foreign tenders and preserve historical receipts (FR-071 / FR-072)",
+    title: "Exchange Rates",
+    subtitle: "Manage authorized USD to KHR exchange rates and historical rate records",
     endpoint: "/fx-rates",
     columns: [
       { key: "from_currency", label: "From" },
@@ -768,8 +768,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rec/recipes": {
     srsScreenId: "UI-REC-01",
     moduleCode: "REC",
-    title: "Versioned Recipes",
-    subtitle: "Version recipes before changing ingredient requirements and block overlapping live versions (FR-073 / FR-074)",
+    title: "Recipes",
+    subtitle: "Maintain standard drink and kitchen recipes with version history and yield sizes",
     endpoint: "/recipes",
     columns: [
       { key: "name", label: "Recipe Name" },
@@ -792,8 +792,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rec/components": {
     srsScreenId: "UI-REC-02",
     moduleCode: "REC",
-    title: "Recipe Components",
-    subtitle: "Convert component units to ingredient base units and reject incompatible units (FR-075 / FR-076)",
+    title: "Recipe Ingredients",
+    subtitle: "Define exact ingredient quantities, units, and preparation trim loss per recipe",
     endpoint: "/components",
     columns: [
       { key: "recipe_id", label: "Recipe ID" },
@@ -813,8 +813,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rec/prep-batches": {
     srsScreenId: "UI-REC-03",
     moduleCode: "REC",
-    title: "Batch Preparations",
-    subtitle: "Consume input lots and create prepared yield lot valued by actual yield unit cost (FR-077 / FR-078)",
+    title: "Batch Preparation",
+    subtitle: "Record house syrups, sauces, and pre-prepped kitchen batches with unit costing",
     endpoint: "/prep-batches",
     columns: [
       { key: "doc_no", label: "Batch No" },
@@ -838,8 +838,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rec/usage-events": {
     srsScreenId: "UI-REC-04",
     moduleCode: "REC",
-    title: "Recipe Usage Ledger",
-    subtitle: "Immutable ingredient consumption ledger at preparation start and linked reversals (FR-079 / FR-080)",
+    title: "Ingredient Usage",
+    subtitle: "Track automatic ingredient deductions from kitchen and bar preparation",
     endpoint: "/usage-events",
     columns: [
       { key: "event_key", label: "Event Key" },
@@ -855,8 +855,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "inv/ingredients": {
     srsScreenId: "UI-INV-01",
     moduleCode: "INV",
-    title: "Ingredients Master",
-    subtitle: "Designated base units, purchase pack multipliers, and live reorder flags (FR-081 / FR-082)",
+    title: "Ingredients",
+    subtitle: "Manage raw ingredients, base units, purchase pack sizes, and minimum stock alerts",
     endpoint: "/ingredients",
     columns: [
       { key: "sku", label: "SKU" },
@@ -880,8 +880,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "inv/lots": {
     srsScreenId: "UI-INV-02",
     moduleCode: "INV",
-    title: "Ingredient Lots (FEFO)",
-    subtitle: "Earliest-expiry lot allocation excluding quarantined and expired lots (FR-083 / FR-084)",
+    title: "Stock Batches",
+    subtitle: "Track received ingredient batches, expiry dates, unit costs, and quality holds",
     endpoint: "/lots",
     columns: [
       { key: "lot_code", label: "Lot Code" },
@@ -902,8 +902,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "inv/movements": {
     srsScreenId: "UI-INV-03",
     moduleCode: "INV",
-    title: "Signed Stock Movements",
-    subtitle: "Append-only stock ledger preserving original entries on linked error reversals (FR-085 / FR-086)",
+    title: "Stock Movements",
+    subtitle: "Complete audit history of deliveries, recipe usage, transfers, waste, and adjustments",
     endpoint: "/movements",
     columns: [
       { key: "event_type", label: "Event Type", isStatus: true },
@@ -917,8 +917,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "inv/locations": {
     srsScreenId: "UI-INV-04",
     moduleCode: "INV",
-    title: "Stock Locations",
-    subtitle: "Separate store, prep, quarantine, and transit bins; block retirement while stock remains (FR-087 / FR-088)",
+    title: "Storage Locations",
+    subtitle: "Manage dry stores, chillers, bar prep bins, and hold areas per outlet",
     endpoint: "/locations",
     columns: [
       { key: "location_code", label: "Location Code" },
@@ -950,7 +950,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-PUR-01",
     moduleCode: "PUR",
     title: "Suppliers",
-    subtitle: "Approve vendors for new purchase commitments and preserve historic references on suspension (FR-089 / FR-090)",
+    subtitle: "Maintain approved food, beverage, and packaging vendors",
     endpoint: "/suppliers",
     columns: [
       { key: "supplier_code", label: "Code" },
@@ -974,7 +974,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-PUR-02",
     moduleCode: "PUR",
     title: "Purchase Orders",
-    subtitle: "Authorize order quantities and prices before receiving and track partial backorders (FR-091 / FR-092)",
+    subtitle: "Create, approve, and track supplier orders and outstanding deliveries",
     endpoint: "/purchase-orders",
     columns: [
       { key: "doc_no", label: "PO Number" },
@@ -992,8 +992,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pur/goods-receipts": {
     srsScreenId: "UI-PUR-03",
     moduleCode: "PUR",
-    title: "Goods Receipts (GRN)",
-    subtitle: "Post accepted packs into base units and deduplicate supplier delivery references (FR-093 / FR-094)",
+    title: "Goods Receipts",
+    subtitle: "Record supplier deliveries into stock and verify delivery note numbers",
     endpoint: "/goods-receipts",
     columns: [
       { key: "doc_no", label: "GRN Number" },
@@ -1010,8 +1010,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "pur/transfers": {
     srsScreenId: "UI-PUR-04",
     moduleCode: "PUR",
-    title: "Branch & Bin Stock Transfers",
-    subtitle: "Track stock in transit and keep unresolved destination discrepancies visible (FR-095 / FR-096)",
+    title: "Stock Transfers",
+    subtitle: "Move stock between outlets or storage locations and confirm received quantities",
     endpoint: "/transfers",
     columns: [
       { key: "doc_no", label: "Transfer No" },
@@ -1030,8 +1030,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "cnt/waste": {
     srsScreenId: "UI-CNT-01",
     moduleCode: "CNT",
-    title: "Waste & Spoilage Log",
-    subtitle: "Distinguish unissued stock spoilage from already-issued prepared discards with mandatory reason & unit (FR-097 / FR-098)",
+    title: "Waste & Spoilage",
+    subtitle: "Record expired stock, spills, and kitchen discards with cost tracking",
     endpoint: "/waste",
     createEndpoint: "/waste/record",
     columns: [
@@ -1052,8 +1052,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "cnt/counts": {
     srsScreenId: "UI-CNT-02",
     moduleCode: "CNT",
-    title: "Blind Stock Counts",
-    subtitle: "Freeze cutoff snapshot isolating later movements and hide expected balances from blind counters (FR-099 / FR-100)",
+    title: "Stock Counts",
+    subtitle: "Run physical inventory counts by storage area with blind count verification",
     endpoint: "/counts",
     columns: [
       { key: "doc_no", label: "Count No" },
@@ -1074,8 +1074,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "cnt/count-lines": {
     srsScreenId: "UI-CNT-03",
     moduleCode: "CNT",
-    title: "Stock Count Observations",
-    subtitle: "Calculate variance = observed - expected in base units and preserve separate recount passes (FR-101 / FR-102)",
+    title: "Count Entries",
+    subtitle: "Review counted quantities against expected system balances and variances",
     endpoint: "/count-lines",
     createEndpoint: "/count-lines/record",
     columns: [
@@ -1095,8 +1095,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "cnt/adjustments": {
     srsScreenId: "UI-CNT-04",
     moduleCode: "CNT",
-    title: "Stock Variance Adjustments",
-    subtitle: "Enforce independent supervisor authorization and single adjustment posting per variance (FR-103 / FR-104)",
+    title: "Stock Adjustments",
+    subtitle: "Approve and post inventory variance adjustments after physical counts",
     endpoint: "/adjustments",
     columns: [
       { key: "doc_no", label: "Adjustment No" },
@@ -1119,8 +1119,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "crm/customers": {
     srsScreenId: "UI-CRM-01",
     moduleCode: "CRM",
-    title: "Customers & Loyalty Profiles",
-    subtitle: "Optional guest enrollment and duplicate phone review before manual profile merge (FR-105 / FR-106)",
+    title: "Customers",
+    subtitle: "Manage guest profiles, contact numbers, language preferences, and loyalty balances",
     endpoint: "/customers",
     createEndpoint: "/customers/register",
     columns: [
@@ -1140,8 +1140,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "crm/loyalty-rules": {
     srsScreenId: "UI-CRM-02",
     moduleCode: "CRM",
-    title: "Loyalty Program Rules",
-    subtitle: "Versioned net-spend point earning excluding service charges and taxes (FR-107 / FR-108)",
+    title: "Loyalty Program",
+    subtitle: "Configure point earning rates and minimum qualifying spend thresholds",
     endpoint: "/loyalty-rules",
     columns: [
       { key: "name", label: "Program Rule" },
@@ -1161,8 +1161,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "crm/point-events": {
     srsScreenId: "UI-CRM-03",
     moduleCode: "CRM",
-    title: "Loyalty Point Ledger",
-    subtitle: "Idempotent point awards, redemptions, and proportional refund reversals (FR-109 / FR-110)",
+    title: "Points History",
+    subtitle: "View earned points, reward redemptions, and refund adjustments",
     endpoint: "/point-events",
     columns: [
       { key: "event_type", label: "Type", isStatus: true },
@@ -1175,8 +1175,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "crm/consents": {
     srsScreenId: "UI-CRM-04",
     moduleCode: "CRM",
-    title: "Customer Messaging Consents",
-    subtitle: "Separate operational pickup notices from promotional opt-ins and verify at dispatch (FR-111 / FR-112)",
+    title: "Notification Preferences",
+    subtitle: "Manage guest SMS and Telegram opt-in preferences for order updates and promotions",
     endpoint: "/consents",
     columns: [
       { key: "purpose", label: "Purpose" },
@@ -1205,8 +1205,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "dlv/channel-orders": {
     srsScreenId: "UI-DLV-01",
     moduleCode: "DLV",
-    title: "Delivery Partner Orders",
-    subtitle: "Deduplicate external partner references and hold unmapped menu codes for review (FR-113 / FR-114)",
+    title: "Delivery Orders",
+    subtitle: "Manage incoming food delivery platform orders and kitchen acceptance",
     endpoint: "/channel-orders",
     columns: [
       { key: "partner_code", label: "Partner" },
@@ -1227,7 +1227,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-DLV-02",
     moduleCode: "DLV",
     title: "Pickup Queue",
-    subtitle: "Sanitized pickup announcements and immediate removal upon collection (FR-115 / FR-116)",
+    subtitle: "Manage counter pickup announcements and guest order collections",
     endpoint: "/pickup-queue",
     columns: [
       { key: "public_code", label: "Public Code" },
@@ -1245,7 +1245,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-DLV-03",
     moduleCode: "DLV",
     title: "Courier Dispatches",
-    subtitle: "Record courier handoff separately from delivery proof and mask PII from unauthorized roles (FR-117 / FR-118)",
+    subtitle: "Track driver handoffs and delivery completion confirmations",
     endpoint: "/dispatches",
     columns: [
       { key: "doc_no", label: "Dispatch No" },
@@ -1262,8 +1262,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "dlv/partner-settlements": {
     srsScreenId: "UI-DLV-04",
     moduleCode: "DLV",
-    title: "Partner Remittance Settlements",
-    subtitle: "Separate platform fees from gross food sales and flag short provider settlements (FR-119 / FR-120)",
+    title: "Partner Settlements",
+    subtitle: "Reconcile delivery platform payouts, commission fees, and remittance variances",
     endpoint: "/partner-settlements",
     columns: [
       { key: "gross", label: "Gross Sales", isMoney: true },
@@ -1287,7 +1287,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     srsScreenId: "UI-FIN-01",
     moduleCode: "FIN",
     title: "Register Shifts",
-    subtitle: "One open drawer session per terminal and currency preserving midnight trading date (FR-121 / FR-122)",
+    subtitle: "View active and closed cashier drawer sessions by terminal and currency",
     endpoint: "/shifts",
     createEndpoint: "/shifts/start",
     columns: [
@@ -1301,8 +1301,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "fin/cash-entries": {
     srsScreenId: "UI-FIN-02",
     moduleCode: "FIN",
-    title: "Physical Cash Drawer Entries",
-    subtitle: "Signed cash sales, refunds, payouts, and drops excluding non-cash QR tenders (FR-123 / FR-124)",
+    title: "Cash Movements",
+    subtitle: "Track cash sales, float top-ups, petty cash payouts, and safe drops",
     endpoint: "/cash-entries",
     columns: [
       { key: "reason_code", label: "Reason", isStatus: true },
@@ -1315,8 +1315,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "fin/closings": {
     srsScreenId: "UI-FIN-03",
     moduleCode: "FIN",
-    title: "Drawer Closings & Variance Review",
-    subtitle: "Expected vs counted cash reconciliation requiring independent review on shortages (FR-125 / FR-126)",
+    title: "Shift Closings",
+    subtitle: "Review end-of-shift cash counts, overages, shortages, and supervisor sign-offs",
     endpoint: "/closings",
     columns: [
       { key: "expected", label: "Expected", isMoney: true },
@@ -1330,8 +1330,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "fin/journals": {
     srsScreenId: "UI-FIN-04",
     moduleCode: "FIN",
-    title: "Accounting Export Journals",
-    subtitle: "Single-currency balanced double-entry ledger preserving stable journal IDs on replay (FR-127 / FR-128)",
+    title: "Journal Entries",
+    subtitle: "Browse balanced double-entry accounting postings ready for financial export",
     endpoint: "/journals",
     columns: [
       { key: "posting_date", label: "Posting Date" },
@@ -1349,24 +1349,24 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rpt/report-runs": {
     srsScreenId: "UI-RPT-01",
     moduleCode: "RPT",
-    title: "Saved Report Runs",
-    subtitle: "Reproducible report snapshots preserving outlet scope, cost policy, and cutoff evidence (FR-129 / FR-130)",
+    title: "Report Snapshots",
+    subtitle: "Access previously generated operational and financial report snapshots",
     endpoint: "/report-runs",
     createEndpoint: "/report-runs/run",
     columns: [
-      { key: "report_code", label: "Report Code" },
+      { key: "report_code", label: "Report" },
       { key: "row_count", label: "Rows" },
-      { key: "cutoff_at", label: "Cutoff Timestamp" },
+      { key: "cutoff_at", label: "Generated At" },
     ],
     createFields: [
-      { key: "report_code", label: "Report Code (RPT-01..RPT-18)", required: true, defaultValue: "RPT-01" },
+      { key: "report_code", label: "Report Template", required: true, defaultValue: "RPT-01" },
     ],
   },
   "rpt/audit-events": {
     srsScreenId: "UI-RPT-02",
     moduleCode: "RPT",
-    title: "Governance Audit Events",
-    subtitle: "Immutable log of price, recipe, comp, void, refund, and approval decisions with secret redaction (FR-131 / FR-132)",
+    title: "Audit Log",
+    subtitle: "Review administrative changes, approvals, price updates, voids, and refunds",
     endpoint: "/audit-events",
     columns: [
       { key: "occurred_at", label: "Occurred At" },
@@ -1380,8 +1380,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rpt/imports": {
     srsScreenId: "UI-RPT-03",
     moduleCode: "RPT",
-    title: "Staged Data Imports",
-    subtitle: "Stage and validate menu, recipe, and opening inventory batches with idempotent key replay (FR-133 / FR-134)",
+    title: "Bulk Imports",
+    subtitle: "Validate and import menu items, recipes, and opening stock balances",
     endpoint: "/imports",
     columns: [
       { key: "doc_no", label: "Batch No" },
@@ -1417,8 +1417,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
   "rpt/device-jobs": {
     srsScreenId: "UI-RPT-04",
     moduleCode: "RPT",
-    title: "Durable Output & Printer Jobs",
-    subtitle: "Transactional station/receipt outbox supporting safe retries without repeating business events (FR-054 / FR-135 / FR-136)",
+    title: "Print Queue",
+    subtitle: "Monitor receipt and kitchen printer jobs and retry failed print dispatches",
     endpoint: "/device-jobs",
     columns: [
       { key: "job_type", label: "Job Type" },
@@ -1607,9 +1607,9 @@ export function ModuleResourceExplorer({
 
   if (!config) {
     return (
-      <Section title="Unknown SRS Resource">
+      <Section title="Page Not Found">
         <p className="khmer-safe text-sm text-muted-foreground">
-          {tr("Route is not registered in the 16-module SRS screen map.")}
+          {tr("The requested management view could not be found.")}
         </p>
       </Section>
     );
@@ -1617,13 +1617,39 @@ export function ModuleResourceExplorer({
 
   const canCreate = Boolean(config.createFields?.length) && (can(config.moduleCode, "create") || can(config.moduleCode, "execute"));
 
+  const formatCellDisplay = (val: unknown): React.ReactNode => {
+    if (val === null || val === undefined || val === "") return "—";
+    if (typeof val === "string") {
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) {
+        return (
+          <span title={val} className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+            #{val.slice(0, 8)}
+          </span>
+        );
+      }
+      if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(val)) {
+        const dt = new Date(val);
+        if (!Number.isNaN(dt.getTime())) return dt.toLocaleString();
+      }
+      return val;
+    }
+    if (typeof val === "object") return JSON.stringify(val);
+    return String(val);
+  };
+
   return (
     <div className="space-y-6">
       <PageHeader
         icon={Database}
         title={config.title}
         subtitle={config.subtitle}
-        badge={<Badge tone="primary">{config.srsScreenId}</Badge>}
+        badge={
+          activeOutlet ? (
+            <Badge tone="primary" dot>
+              {activeOutlet.code}
+            </Badge>
+          ) : undefined
+        }
         action={
           <>
             <Button variant="outline" size="sm" onClick={loadList} disabled={busy}>
@@ -1718,15 +1744,9 @@ export function ModuleResourceExplorer({
                           </td>
                         );
                       }
-                      const str =
-                        raw === null || raw === undefined
-                          ? "—"
-                          : typeof raw === "object"
-                          ? JSON.stringify(raw)
-                          : String(raw);
                       return (
                         <td key={col.key} className="khmer-safe max-w-[220px] truncate px-4 py-3 text-xs font-medium">
-                          {str}
+                          {formatCellDisplay(raw)}
                         </td>
                       );
                     })}
@@ -1775,8 +1795,8 @@ export function ModuleResourceExplorer({
           setCreateOpen(false);
           if (initialRecordId === "new") router.replace(`/${moduleSlug}/${resourceSlug}`);
         }}
-        title={`Create ${config.title}`}
-        subtitle={`${config.srsScreenId} · ${config.endpoint}`}
+        title={`New ${config.title}`}
+        subtitle="Complete the fields below to save a new record"
       >
         <form onSubmit={handleCreateSubmit} className="space-y-4">
           {(config.createFields || []).map((f) => (
@@ -1818,36 +1838,72 @@ export function ModuleResourceExplorer({
       <Modal
         open={Boolean(inspected)}
         onClose={() => setInspected(null)}
-        title={`Record Detail & Audit History (${config.srsScreenId})`}
+        title="Record Details & Activity History"
         maxWidth="max-w-2xl"
       >
         {inspected ? (
-          <div className="space-y-4">
-            <pre className="max-h-64 overflow-auto rounded-xl border border-border bg-muted/40 p-3.5 font-mono text-xs text-foreground">
-              {JSON.stringify(inspected, null, 2)}
-            </pre>
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {Object.entries(inspected)
+                .filter(
+                  ([k, v]) =>
+                    !["tenant_id", "row_version", "created_by", "updated_by", "password_hash", "totp_secret"].includes(k) &&
+                    v !== null &&
+                    v !== undefined &&
+                    v !== ""
+                )
+                .map(([k, v]) => {
+                  const humanKey = k
+                    .replace(/_/g, " ")
+                    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+                  const isBool = typeof v === "boolean";
+                  const isStatusField = ["status", "state", "state_code", "outcome"].includes(k);
+                  return (
+                    <div key={k} className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                        {humanKey}
+                      </p>
+                      <div className="khmer-safe mt-1 break-words text-xs font-semibold text-foreground">
+                        {isBool ? (
+                          <Badge tone={v ? "success" : "neutral"}>{v ? "Yes" : "No"}</Badge>
+                        ) : isStatusField && typeof v === "string" ? (
+                          <Badge tone={statusToTone(v)} dot>
+                            {trStatus(v)}
+                          </Badge>
+                        ) : typeof v === "object" ? (
+                          <span className="font-mono text-[11px] text-muted-foreground">
+                            {Array.isArray(v) ? `${v.length} item(s)` : Object.entries(v as Record<string, unknown>).map(([sk, sv]) => `${sk}: ${String(sv)}`).join(" · ") || "—"}
+                          </span>
+                        ) : (
+                          formatCellDisplay(v)
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
 
             <div>
               <h4 className="khmer-safe mb-2 flex items-center gap-1.5 text-xs font-bold uppercase text-muted-foreground">
                 <History className="h-3.5 w-3.5" />
-                {tr("Immutable Audit Events")} ({historyEvents.length})
+                {tr("Activity History")} ({historyEvents.length})
               </h4>
               {historyEvents.length === 0 ? (
                 <p className="khmer-safe text-xs text-muted-foreground">
-                  {tr("No state-change audit events recorded for this entity ID yet.")}
+                  {tr("No activity history recorded for this item yet.")}
                 </p>
               ) : (
                 <div className="max-h-48 space-y-1.5 overflow-y-auto">
                   {historyEvents.map((ev) => (
                     <div key={ev.id} className="rounded-xl border border-border p-2.5 text-xs">
                       <div className="flex items-center justify-between">
-                        <Badge tone="primary">{ev.action_code}</Badge>
+                        <Badge tone="primary">{String(ev.action_code || "").replace(/_/g, " ")}</Badge>
                         <span className="tabular-nums text-muted-foreground">
                           {new Date(ev.occurred_at).toLocaleString()}
                         </span>
                       </div>
-                      <p className="mt-1 font-mono text-[11px] text-muted-foreground">
-                        Actor: {ev.actor_ref} · {JSON.stringify(ev.before_after)}
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        {tr("Staff Member")}: <span className="font-mono font-semibold text-foreground">{ev.actor_ref}</span>
                       </p>
                     </div>
                   ))}

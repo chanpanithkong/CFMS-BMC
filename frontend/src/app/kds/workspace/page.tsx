@@ -52,7 +52,7 @@ export default function KdsExpediterWorkspacePage() {
         method: "POST",
         body: JSON.stringify({ ticket_id: ticketId }),
       });
-      setBanner({ tone: "info", text: "Preparation started and frozen FEFO recipe ingredients issued once." });
+      setBanner({ tone: "info", text: "Preparation started and recipe ingredients deducted from stock." });
       await loadKds();
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Cannot start preparation" });
@@ -115,8 +115,8 @@ export default function KdsExpediterWorkspacePage() {
     <div className="space-y-5">
       <PageHeader
         icon={ChefHat}
-        title="Kitchen, Barista KDS & Expediter View"
-        subtitle="Sanitized station tickets (zero guest PII), dietary acknowledgments, atomic recipe issues, and handoff coordination"
+        title="Kitchen & Barista Display"
+        subtitle="Live preparation tickets, dietary alerts, remake handling, and counter handoff"
         action={
           <>
             <Button
@@ -307,8 +307,8 @@ export default function KdsExpediterWorkspacePage() {
       <Modal
         open={Boolean(remakeItem)}
         onClose={() => setRemakeItem(null)}
-        title="Authorize Station Remake (FR-051 / FR-052)"
-        subtitle="Links replacement to original preparation item, records disposal loss, and issues replacement stock at $0 guest charge"
+        title="Request Item Remake"
+        subtitle="Sends a replacement preparation item to the station and logs waste at no extra charge to the guest"
       >
         <form onSubmit={handleAuthorizeRemake} className="space-y-4">
           <div>

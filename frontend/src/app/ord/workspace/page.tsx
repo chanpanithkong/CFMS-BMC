@@ -325,8 +325,8 @@ export default function QuickSaleWorkspacePage() {
       {/* Persistent Top Context Strip (SRS Section 14.1) */}
       <PageHeader
         icon={ShoppingCart}
-        title="Quick Sale POS & Counter Fulfillment"
-        subtitle="Bilingual menu entry, modifier cardinality checks, split tenders, and atomic station firing"
+        title="Point of Sale"
+        subtitle="Fast counter ordering, table service, item modifiers, and dual-currency checkout"
         badge={
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone="primary" dot>
@@ -344,7 +344,7 @@ export default function QuickSaleWorkspacePage() {
           <div className="flex items-center gap-2">
             <Badge tone="neutral">
               <Barcode className="mr-1 h-3.5 w-3.5" />
-              {tr("HID Scanner Ready (<50ms)")}
+              {tr("Barcode Scanner Ready")}
             </Badge>
             <Button variant="outline" size="sm" onClick={startFreshOrder}>
               <Plus className="h-3.5 w-3.5" />
@@ -408,9 +408,9 @@ export default function QuickSaleWorkspacePage() {
                   <Select
                     value={selectedCustomerId}
                     onChange={setSelectedCustomerId}
-                    placeholder="Anonymous Guest (FR-105)"
+                    placeholder="Walk-In Guest"
                     options={[
-                      { value: "", label: "Anonymous Guest" },
+                      { value: "", label: "Walk-In Guest" },
                       ...customers.map((c) => ({
                         value: c.id,
                         label: `${c.name} (${c.points_balance} pts)`,
@@ -665,7 +665,7 @@ export default function QuickSaleWorkspacePage() {
         {configItem ? (
           <form onSubmit={handleAddLine} className="space-y-4">
             <div>
-              <FieldLabel required>Size Variant (FR-011 / FR-012)</FieldLabel>
+              <FieldLabel required>Size</FieldLabel>
               <div className="grid grid-cols-2 gap-2">
                 {(configItem.variants || []).map((v: any) => (
                   <button
@@ -734,7 +734,7 @@ export default function QuickSaleWorkspacePage() {
                 />
               </div>
               <div className="col-span-2">
-                <FieldLabel>Preparation Note (FR-039 / FR-044)</FieldLabel>
+                <FieldLabel>Preparation Note</FieldLabel>
                 <Input
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
@@ -746,8 +746,8 @@ export default function QuickSaleWorkspacePage() {
             <PillToggle
               checked={dietaryFlagged}
               onChange={setDietaryFlagged}
-              label="Flag Dietary / Allergy Request (FR-044)"
-              description="Requires explicit station acknowledgment on KDS before preparation start"
+              label="Allergy or Dietary Alert"
+              description="Requires explicit station confirmation on the kitchen or bar display before preparation starts"
             />
 
             <div className="flex justify-end gap-2 pt-2">
@@ -767,8 +767,8 @@ export default function QuickSaleWorkspacePage() {
       <Modal
         open={payOpen}
         onClose={() => setPayOpen(false)}
-        title="Collect Verified Tender"
-        subtitle="Combine Cash (USD or KHR) and verified KHQR payments against remaining check balance"
+        title="Collect Payment"
+        subtitle="Accept cash (USD or KHR) or KHQR electronic payment toward the remaining balance"
       >
         <form onSubmit={handlePostTender} className="space-y-4">
           <div className="rounded-xl border border-border bg-muted/40 p-3 text-sm">
@@ -780,18 +780,18 @@ export default function QuickSaleWorkspacePage() {
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <FieldLabel>Tender Method</FieldLabel>
+              <FieldLabel>Payment Method</FieldLabel>
               <Select
                 value={payMethod}
                 onChange={setPayMethod}
                 options={[
-                  { value: "cash", label: "Physical Cash Drawer" },
-                  { value: "qr", label: "KHQR Electronic Payment" },
+                  { value: "cash", label: "Cash Drawer" },
+                  { value: "qr", label: "KHQR Payment" },
                 ]}
               />
             </div>
             <div>
-              <FieldLabel>Tender Currency (LOC-03)</FieldLabel>
+              <FieldLabel>Payment Currency</FieldLabel>
               <Select
                 value={payCurrency}
                 onChange={(cur) => {

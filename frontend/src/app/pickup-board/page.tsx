@@ -41,8 +41,8 @@ export default function PublicPickupBoardPage() {
     <div className="space-y-6">
       <PageHeader
         icon={ShoppingBag}
-        title="Public Guest Pickup Display (FR-115 / SEC-23)"
-        subtitle="Sanitized public ready board showing ONLY pickup codes and counters — zero guest names, phones, or receipt secrets"
+        title="Order Pickup Status"
+        subtitle="Live preparation and counter collection display for guests"
         action={
           <div className="flex items-center gap-2">
             <div className="w-56">

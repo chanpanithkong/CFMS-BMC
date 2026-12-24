@@ -94,11 +94,11 @@ export default function ReportsAndJournalWorkspacePage() {
     <div className="space-y-6">
       <PageHeader
         icon={FileBarChart2}
-        title="Enterprise Reports & Double-Entry Accounting"
-        subtitle="18 SRS operational & financial reports (RPT-01 to RPT-18) with PDF/XLSX export and live balanced General Ledger"
+        title="Reports & General Ledger"
+        subtitle="Operational, sales, inventory, and financial reports with PDF/Excel export and balanced double-entry accounting"
         badge={
-          <Badge tone={canViewCost ? "success" : "warning"}>
-            {canViewCost ? "Cost & Margin Visible" : "Cost Masked (SEC-06)"}
+          <Badge tone={canViewCost ? "success" : "info"}>
+            {canViewCost ? "Cost & Margin Included" : "Sales View"}
           </Badge>
         }
         action={
@@ -110,7 +110,7 @@ export default function ReportsAndJournalWorkspacePage() {
                 mode === "explorer" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              {tr("Report Explorer (18)")}
+              {tr("Business Reports")}
             </button>
             <button
               type="button"
@@ -119,7 +119,7 @@ export default function ReportsAndJournalWorkspacePage() {
                 mode === "journal" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
               }`}
             >
-              {tr("Double-Entry Journal")}
+              {tr("General Ledger")}
             </button>
           </div>
         }
@@ -129,12 +129,12 @@ export default function ReportsAndJournalWorkspacePage() {
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
           {/* Left Report Selector */}
           <div className="space-y-4 xl:col-span-4">
-            <Section title="Report Catalogue" description="Filter by functional domain or code">
+            <Section title="Report Library" description="Browse by operational area">
               <div className="space-y-3">
                 <Input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search RPT-01, sales, waste, loyalty..."
+                  placeholder="Search sales, inventory, shifts, loyalty..."
                 />
                 <div className="flex flex-wrap gap-1.5">
                   {domains.map((dom) => (
@@ -169,9 +169,8 @@ export default function ReportsAndJournalWorkspacePage() {
                             : "border-border bg-card text-foreground hover:bg-muted"
                         }`}
                       >
-                        <div>
-                          <p className="font-mono text-xs font-bold">{r.code}</p>
-                          <p className="khmer-safe text-sm font-semibold">{tr(r.title)}</p>
+                        <div className="min-w-0">
+                          <p className="khmer-safe truncate text-sm font-semibold">{tr(r.title)}</p>
                           <p className="khmer-safe text-[11px] text-muted-foreground">{tr(r.domain)}</p>
                         </div>
                       </button>
@@ -185,11 +184,11 @@ export default function ReportsAndJournalWorkspacePage() {
           {/* Right Report Execution & Output Table */}
           <div className="space-y-4 xl:col-span-8">
             <Section
-              title={reportResult ? `${reportResult.report_code} — ${tr(reportResult.title)}` : selectedCode}
+              title={reportResult ? tr(reportResult.title) : "Report Preview"}
               description={
                 reportResult
-                  ? `Scoped Outlets: ${(reportResult.scoped_outlets || []).join(", ")} · Cutoff: ${reportResult.cutoff_at}`
-                  : "Select parameters and execute"
+                  ? `Outlets: ${(reportResult.scoped_outlets || []).join(", ")} · Generated ${new Date(reportResult.cutoff_at).toLocaleString()}`
+                  : "Choose a date range and run report"
               }
               actions={
                 <div className="flex flex-wrap items-center gap-2">
@@ -291,17 +290,17 @@ export default function ReportsAndJournalWorkspacePage() {
               tone="info"
             />
             <StatCard
-              label="Trial Balance Equality (FR-127)"
+              label="Ledger Balance Status"
               value={usdTb.balanced ? "BALANCED" : "UNBALANCED"}
-              subvalue="Control accounts 101–503 verified"
+              subvalue="Debits equal credits across all accounts"
               icon={BookOpen}
               tone={usdTb.balanced ? "success" : "danger"}
             />
           </div>
 
           <Section
-            title="Immutable Double-Entry Accounting Ledger"
-            description="Control accounts: 101 Cash, 102 QR clearing, 103 Partner receivable, 130 Inventory, 201 Supplier payable, 400 Menu sales, 501 F&B cost, 502 Platform fee, 503 Waste"
+            title="General Ledger Journal Entries"
+            description="Cash, KHQR clearing, partner receivables, inventory, supplier payables, menu revenue, food cost, and waste"
             flush
             actions={
               <Badge tone={usdTb.balanced ? "success" : "danger"} dot>

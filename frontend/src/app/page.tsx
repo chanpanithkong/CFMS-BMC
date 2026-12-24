@@ -54,8 +54,8 @@ export default function DashboardPage() {
     <div className="space-y-6">
       <PageHeader
         icon={LayoutDashboard}
-        title="Executive Operations Dashboard"
-        subtitle="Real-time outlet sales, KDS preparation load, stock replenishment alerts, and verified collections"
+        title="Operations Overview"
+        subtitle="Live outlet sales, kitchen preparation queue, low-stock alerts, and recent receipts"
         badge={
           activeOutlet ? (
             <Badge tone="primary" dot>
@@ -72,13 +72,13 @@ export default function DashboardPage() {
             {can("KDS", "view") ? (
               <Button variant="secondary" size="sm" onClick={() => router.push("/kds/workspace")}>
                 <ChefHat className="h-4 w-4" />
-                {tr("Expediter & KDS")}
+                {tr("Kitchen & Bar Display")}
               </Button>
             ) : null}
             {can("ORD", "view") ? (
               <Button size="sm" onClick={() => router.push("/ord/workspace")}>
                 <ShoppingCart className="h-4 w-4" />
-                {tr("Quick Sale POS")}
+                {tr("Point of Sale")}
               </Button>
             ) : null}
           </>
@@ -225,13 +225,13 @@ export default function DashboardPage() {
       {/* Bottom Row: Low-Stock Reorder Queue + Recent Collections */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <Section
-          title="Low-Stock Replenishment Queue (FR-082)"
-          description="Ingredients whose eligible FEFO balance is at or below reorder threshold"
+          title="Low-Stock Replenishment"
+          description="Ingredients currently at or below their minimum stock threshold"
           flush
           actions={
             can("INV", "view") ? (
               <Button variant="outline" size="xs" onClick={() => router.push("/inv/workspace")}>
-                {tr("Replenishment")}
+                {tr("Stock & Purchasing")}
               </Button>
             ) : null
           }

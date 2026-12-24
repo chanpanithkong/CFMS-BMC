@@ -95,7 +95,7 @@ export default function MyAccountPage() {
       setTotpSecret(null);
       setTotpCode("");
       await refreshMe();
-      setBanner({ tone: "success", text: "TOTP 2FA enabled on your account (FR-006 / SEC-09)." });
+      setBanner({ tone: "success", text: "Two-factor authentication enabled on your account." });
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Invalid authenticator code" });
     }
@@ -127,8 +127,8 @@ export default function MyAccountPage() {
     <div className="space-y-6">
       <PageHeader
         icon={UserCircle2}
-        title="My Staff Account & Security"
-        subtitle="Identity profile, TOTP 2FA authenticator setup (FR-006), active session revocation, and sign-in audit trail"
+        title="My Account & Security"
+        subtitle="Manage your display profile, password, two-factor authentication, and signed-in devices"
         badge={
           <div className="flex items-center gap-1.5">
             {roles.map((r) => (
@@ -178,7 +178,7 @@ export default function MyAccountPage() {
             </form>
           </Section>
 
-          <Section title="Password Update" description="Minimum 8 characters hashed with bcrypt">
+          <Section title="Change Password" description="Use at least 8 characters for strong account security">
             <form onSubmit={handleChangePassword} className="space-y-4">
               <div>
                 <FieldLabel required>Current Password</FieldLabel>
@@ -202,13 +202,13 @@ export default function MyAccountPage() {
         {/* Right Column: TOTP 2FA + Active Sessions */}
         <div className="space-y-6">
           <Section
-            title="Two-Factor Authentication (FR-006 / SEC-09)"
-            description="Required for elevated administrative mutations and RBAC permission changes"
+            title="Two-Factor Authentication"
+            description="Add an extra layer of protection with a 6-digit authenticator app code"
           >
             {user?.mfa_enabled ? (
               <div className="space-y-3">
                 <div className="rounded-xl border border-success/25 bg-success-soft p-3 text-xs text-success">
-                  {tr("Authenticator TOTP 2FA is active on your account.")}
+                  {tr("Two-factor authentication is active on your account.")}
                 </div>
                 <div>
                   <FieldLabel>Enter 6-Digit Code to Disable 2FA</FieldLabel>
@@ -233,9 +233,8 @@ export default function MyAccountPage() {
             ) : (
               <form onSubmit={handleEnable2fa} className="space-y-3">
                 <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs">
-                  <p className="khmer-safe font-semibold text-foreground">{tr("Secret Key (Base32)")}:</p>
+                  <p className="khmer-safe font-semibold text-foreground">{tr("Authenticator Setup Key")}:</p>
                   <p className="mt-1 font-mono text-sm font-bold text-primary">{totpSecret}</p>
-                  {totpUri ? <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">{totpUri}</p> : null}
                 </div>
                 <div>
                   <FieldLabel required>Verify 6-Digit Authenticator Code</FieldLabel>
@@ -252,7 +251,7 @@ export default function MyAccountPage() {
             )}
           </Section>
 
-          <Section title="Active Refresh-Token Sessions" flush>
+          <Section title="Active Signed-In Devices" flush>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-sm">
                 <thead>

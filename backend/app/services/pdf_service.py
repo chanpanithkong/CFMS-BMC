@@ -100,7 +100,7 @@ def render_report_pdf(
     story.append(Spacer(1, 5 * mm))
     story.append(
         Paragraph(
-            f"Generated UTC: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} · ICTBMC-FBPOS-SRS-2026-001",
+            f"Generated UTC: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} · ICT BMC Hospitality Suite",
             sub,
         )
     )
