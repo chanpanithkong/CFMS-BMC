@@ -1,0 +1,66 @@
+# ─── Environment & Secrets ──────────────────────────────────────────────────
+.env
+.env.local
+.env.*.local
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# ─── Python / FastAPI Backend ───────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+*.db
+*.sqlite
+*.sqlite3
+backend/storage_artifacts/
+
+# ─── Node.js / Next.js Frontend ─────────────────────────────────────────────
+node_modules/
+.pnp
+.pnp.js
+.next/
+out/
+frontend/build/
+*.tsbuildinfo
+next-env.d.ts
+.pnpm-debug.log*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# ─── Docker, Database Dumps & TLS Certificates ──────────────────────────────
+backups/
+*.dump
+*.dump.gz
+*.sql.gz
+nginx/certs/*.pem
+nginx/certs/*.key
+nginx/certs/*.crt
+
+# ─── OS & Editor Files ──────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.log
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

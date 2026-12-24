@@ -1,0 +1,156 @@
+# ICT BMC Café & Food & Beverage POS (`CFMS-BMC` v1.0)
+
+Enterprise bilingual (**English / ខ្មែរ**) multi-outlet Café, Quick-Service, and Full-Service Restaurant POS & Back-Office platform built to the **`ICTBMC-FBPOS-SRS-2026-001`** Software Requirements Specification (`docs/ICT_BMC_Cafe_and_Food_Beverage_POS_SRS_v1.0.md`).
+
+---
+
+## Key Capabilities
+
+- **16 End-to-End SRS Modules (`M01`–`M16`) & 72 PostgreSQL Tables:** Complete coverage of `FR-001`–`FR-136`, `BR-*`, `SEC-01`–`SEC-30`, `NFR-01`–`NFR-45`, and `LOC-01`–`LOC-05`.
+- **Dual-Currency Cambodia Operations (`USD` & `KHR`):** Snapshot exchange rate (`$1 = 4,000 ៛`), separate `USD` and `KHR` register drawer shifts, exact minor-unit bill splitting (`$10.00 / 3 -> $3.33 + $3.33 + $3.34`), KHQR provider webhook ingestion, and `04:00` `Asia/Phnom_Penh` trading-day cutoff rollover.
+- **Live KDS, Expediter & Sanitized Public Pickup Board:** Deduplicated station routing (`Bar`, `Hot Kitchen`, `Pastry`), mandatory dietary/allergy acknowledgment gate, atomic `FEFO` lot ingredient deduction on ticket start (with oat milk / extra shot recipe deltas), and PII-free public pickup screen.
+- **12-Role × 16-Module RBAC, TOTP 2FA & Immutable Audit:** Half-open `[valid_from, valid_until)` temporary grants, paired terminal enforcement, idle POS lock screen, independent supervisor override approvals, secret-redacting `audit_events`, binary magic-byte file verification (`.jpg`, `.png`, `.webp`, `.pdf`), and 15-minute AWS SigV4 presigned MinIO URLs.
+- **18 SRS Reports (`RPT-01`–`RPT-18`) & Balanced Double-Entry GL:** A4 PDF (`ReportLab`), 80mm thermal receipts, native `.xlsx` (`openpyxl`) exports, and live balanced General Ledger (`101`–`503`).
+- **Full Bilingual `EN / KM` UI & Hardware Scanner Support:** Instant English/Khmer Unicode switching (`0` missing locale keys), custom portal-rendered dropdowns (zero native OS `<select>` popups), light/dark themes, and `<50ms` HID keyboard-wedge barcode scanning.
+
+---
+
+## Architecture & Repository Layout
+
+```text
+CFMS-BMC/
+├── backend/                     # FastAPI + Async SQLAlchemy 2.0 + Alembic + ReportLab/OpenPyXL
+│   ├── alembic/                 # 72-table baseline migration (20261224_0001_srs_baseline.py)
+│   ├── app/
+│   │   ├── api/v1/              # Modular REST routers across all 16 SRS modules
+│   │   ├── core/                # Settings, AsyncEngine, JWT/TOTP 2FA, 12-role RBAC matrix
+│   │   ├── models/              # 64 SRS domain tables + 8 enterprise support tables
+│   │   ├── schemas/             # Standardized ok() / error envelope serializers
+│   │   └── services/            # POS pricing/split/FEFO engine, PDF/XLSX reports, MinIO, seeder
+│   └── tests/                   # End-to-end SRS acceptance suite (test_srs_acceptance.py)
+├── frontend/                    # Next.js 15 App Router (output: "standalone") + Tailwind CSS
+│   └── src/
+│       ├── app/                 # Executive dashboard, POS/KDS/Billing/Shift/Stock workspaces & 16 modules
+│       ├── components/          # AppShell, AuthProvider, custom UI primitives, 3-view RBAC Matrix
+│       └── lib/                 # API client, HID barcode hook, bilingual EN/KM dictionary (km.json)
+├── nginx/
+│   ├── nginx.conf               # Local HTTP reverse proxy (:80 -> frontend:3000 & backend:8000)
+│   └── nginx.tls.conf           # Production TLS 1.2/1.3 + HSTS blueprint
+├── docs/                        # Full SRS v1.0 specification markdown
+├── .env.example                 # Root Docker & application environment template
+└── docker-compose.yml           # postgres, pg_backup, minio, backend, frontend, nginx
+```
+
+---
+
+## Quick Start (Docker Compose)
+
+1. **Prepare environment variables:**
+   ```bash
+   cp .env.example .env
+   ```
+   *(A ready-to-run `.env` is already configured for local development.)*
+
+2. **Build and start all 6 services:**
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   ```
+
+3. **Open the live services:**
+
+   | Service | URL | Notes |
+   |---|---|---|
+   | **Web Application (via Nginx)** | http://localhost:8080 | Recommended entry point (`/api/v1` + Next.js UI) |
+   | **Next.js Standalone UI** | http://localhost:3010 | Direct frontend container |
+   | **FastAPI OpenAPI / Swagger** | http://localhost:8010/docs | Direct backend API + `/health/ready` |
+   | **MinIO S3 Console** | http://localhost:9001 | `minioadmin` / `minioadmin123` |
+   | **PostgreSQL 16** | `localhost:5433` | `cfms` / `cfms_secret` (DB: `cfms_bmc`) |
+
+---
+
+## Demo Staff Accounts
+
+When `AUTO_SEED=true`, the platform seeds two outlets (`PP01` BKK1 Flagship Café and `SR01` Siem Reap Riverside), paired terminals, menu items, modifiers, recipes, FEFO lots, worked orders, and **11 role-specific accounts** (all using password `Admin@2026!`):
+
+| Login Name | Role Code | Role Title | Default Outlet |
+|---|---|---|---|
+| `admin` | `ADM` | Merchant Administrator | `PP01` & `SR01` |
+| `supervisor` | `LEAD` | Shift Supervisor | `PP01` & `SR01` |
+| `cashier` | `CASH` | Cashier | `PP01` |
+| `server` | `WAIT` | Server / Order Taker | `PP01` |
+| `barista` | `COOK` | Barista / Line Cook | `PP01` |
+| `chef` | `CHEF` | Kitchen / Recipe Manager | `PP01` |
+| `stock` | `STOCK` | Inventory Controller | `PP01` |
+| `buyer` | `BUY` | Purchasing Officer | `PP01` |
+| `menu` | `MENU` | Menu & Pricing Manager | `PP01` |
+| `finance` | `FIN` | Accountant / Finance Officer | `PP01` & `SR01` |
+| `auditor` | `AUD` | Auditor (Read-Only) | `PP01` & `SR01` |
+
+---
+
+## 16 SRS Modules & Primary Routes
+
+| Code | Module | Primary Workspaces & Routes |
+|---|---|---|
+| `M01 / IAM` | Outlet Administration & Access | `/settings`, `/account`, `/iam/outlets`, `/iam/terminals`, `/iam/users`, `/iam/grants` |
+| `M02 / MNU` | Menu, Variants & Modifiers | `/mnu/menu-items`, `/mnu/variants`, `/mnu/modifier-groups`, `/mnu/options` |
+| `M03 / PRC` | Price Books, Offers & Charges | `/prc/price-books`, `/prc/offers`, `/prc/charges`, `/prc/overrides` |
+| `M04 / FLR` | Dining Areas & Table Service | `/flr/areas`, `/flr/dining-tables`, `/flr/table-sessions`, `/flr/seat-allocations` |
+| `M05 / ORD` | Order Entry & Fulfillment | `/ord/workspace` (**Quick Sale POS**), `/ord/orders`, `/ord/order-lines`, `/ord/handoffs` |
+| `M06 / KDS` | Kitchen & Barista Display | `/kds/workspace` (**Expediter & Live KDS**), `/kds/stations`, `/kds/tickets`, `/kds/remakes` |
+| `M07 / BIL` | Checks, Splitting & Receipts | `/bil/workspace` (**Split & Settle**), `/bil/checks`, `/bil/splits`, `/bil/receipts` |
+| `M08 / PAY` | Dual-Currency Tenders & Refunds | `/pay/tenders`, `/pay/payment-events`, `/pay/refunds`, `/pay/fx-rates` |
+| `M09 / REC` | Recipes, Batch Prep & Usage | `/rec/recipes`, `/rec/components`, `/rec/prep-batches`, `/rec/usage-events` |
+| `M10 / INV` | Ingredients & FEFO Lot Stock | `/inv/workspace` (**Replenishment**), `/inv/ingredients`, `/inv/lots`, `/inv/movements` |
+| `M11 / PUR` | Purchasing, GRN & Transfers | `/pur/suppliers`, `/pur/purchase-orders`, `/pur/goods-receipts`, `/pur/transfers` |
+| `M12 / CNT` | Waste & Blind Stock Counts | `/cnt/waste`, `/cnt/counts`, `/cnt/count-lines`, `/cnt/adjustments` |
+| `M13 / CRM` | Customers, Loyalty & Consent | `/crm/customers`, `/crm/loyalty-rules`, `/crm/point-events`, `/crm/consents` |
+| `M14 / DLV` | Pickup Queue & Delivery Partners | `/pickup-board` (**Public Display**), `/dlv/channel-orders`, `/dlv/partner-settlements` |
+| `M15 / FIN` | Shift Close & Double-Entry GL | `/fin/workspace` (**Close Register**), `/fin/shifts`, `/fin/closings`, `/fin/journals` |
+| `M16 / RPT` | 18 Reports, Audit & Device Jobs | `/reports` (**18 Reports + GL**), `/rpt/report-runs`, `/rpt/audit-events`, `/rpt/device-jobs` |
+
+---
+
+## Local Development & Verification
+
+### Backend (Python 3.12+)
+
+```bash
+cd backend
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# Verify Alembic migration lineage
+python -m alembic history
+
+# Run end-to-end SRS acceptance test suite
+python -m pytest -v
+
+# Start local API server
+uvicorn app.main:app --reload --port 8010
+```
+
+### Frontend (Node.js 22+ & pnpm)
+
+```bash
+cd frontend
+pnpm install
+
+# Run TypeScript type-check
+pnpm exec tsc --noEmit
+
+# Start Next.js development server
+pnpm dev
+```
+
+### Automated PostgreSQL Backups (`pg_backup`)
+
+The `pg_backup` container runs daily compressed `pg_dump -Fc | gzip` archives into the shared `pg_backups` volume (`/backups`) with automatic 14-day retention pruning:
+
+```bash
+# List verified backup archives
+docker compose exec backend ls -lh /backups
+```

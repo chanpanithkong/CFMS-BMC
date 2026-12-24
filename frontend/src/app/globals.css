@@ -1,0 +1,112 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: 248 250 252;
+  --fg: 15 23 42;
+  --card: 255 255 255;
+  --muted: 241 245 249;
+  --muted-fg: 100 116 139;
+  --border: 226 232 240;
+
+  --primary: 79 70 229;
+  --primary-fg: 255 255 255;
+  --accent: 238 242 255;
+
+  --success: 5 150 105;
+  --success-soft: 16 185 129;
+  --warning: 217 119 6;
+  --warning-soft: 245 158 11;
+  --danger: 225 29 72;
+  --danger-soft: 244 63 94;
+  --info: 2 132 199;
+  --info-soft: 14 165 233;
+}
+
+.dark {
+  --bg: 9 14 26;
+  --fg: 241 245 249;
+  --card: 17 24 39;
+  --muted: 30 41 59;
+  --muted-fg: 148 163 184;
+  --border: 51 65 85;
+
+  --primary: 99 102 241;
+  --primary-fg: 255 255 255;
+  --accent: 30 35 66;
+
+  --success: 52 211 153;
+  --success-soft: 16 185 129;
+  --warning: 251 191 36;
+  --warning-soft: 245 158 11;
+  --danger: 251 113 133;
+  --danger-soft: 244 63 94;
+  --info: 56 189 248;
+  --info-soft: 14 165 233;
+}
+
+html[data-accent="emerald"] {
+  --primary: 5 150 105;
+  --accent: 209 250 229;
+}
+html.dark[data-accent="emerald"] {
+  --primary: 16 185 129;
+  --accent: 6 58 45;
+}
+
+html[data-accent="amber"] {
+  --primary: 217 119 6;
+  --accent: 254 243 199;
+}
+html.dark[data-accent="amber"] {
+  --primary: 245 158 11;
+  --accent: 69 40 10;
+}
+
+html[data-accent="rose"] {
+  --primary: 225 29 72;
+  --accent: 255 228 230;
+}
+html.dark[data-accent="rose"] {
+  --primary: 244 63 94;
+  --accent: 76 17 35;
+}
+
+html[data-accent="cyan"] {
+  --primary: 8 145 178;
+  --accent: 207 250 254;
+}
+html.dark[data-accent="cyan"] {
+  --primary: 6 182 212;
+  --accent: 12 54 68;
+}
+
+html[data-scale="sm"] {
+  font-size: 14px;
+}
+html[data-scale="md"] {
+  font-size: 15.5px;
+}
+html[data-scale="lg"] {
+  font-size: 17px;
+}
+html[data-scale="xl"] {
+  font-size: 18.5px;
+}
+
+body {
+  background-color: rgb(var(--bg));
+  color: rgb(var(--fg));
+  font-family: var(--font-inter), var(--font-khmer), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.khmer-safe {
+  line-height: 1.65;
+  letter-spacing: 0;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
