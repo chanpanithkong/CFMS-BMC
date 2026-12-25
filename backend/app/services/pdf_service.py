@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from html import escape
 import io
 import os
 from typing import Any
@@ -75,8 +76,8 @@ def render_report_pdf(
 
     cols = columns or (list(rows[0].keys()) if rows else ["Status"])
     table_data: list[list[Any]] = [[Paragraph(str(c).replace("_", " ").title(), hdr_style) for c in cols]]
-    for r in rows[:300]:
-        table_data.append([Paragraph(str(r.get(c, "—")), cell_style) for c in cols])
+    for r in rows:
+        table_data.append([Paragraph(escape("—" if r.get(c) is None else str(r[c])), cell_style) for c in cols])
     if not rows:
         table_data.append([Paragraph("No records in selected filter window", cell_style)] + [Paragraph("", cell_style) for _ in cols[1:]])
 
@@ -109,65 +110,80 @@ def render_report_pdf(
 
 
 def render_receipt_80mm_pdf(receipt_no: str, snapshot: dict[str, Any], is_reprint: bool = False) -> bytes:
-    font_name = _ensure_font()
-    buf = io.BytesIO()
-    page_w = 80 * mm
-    page_h = 200 * mm
-    doc = SimpleDocTemplate(
-        buf,
-        pagesize=(page_w, page_h),
-        leftMargin=4 * mm,
-        rightMargin=4 * mm,
-        topMargin=5 * mm,
-        bottomMargin=5 * mm,
-        title=f"Receipt {receipt_no}",
-    )
-    styles = getSampleStyleSheet()
-    title_st = ParagraphStyle("RT", parent=styles["Heading3"], fontName=font_name, fontSize=10, alignment=1)
-    meta_st = ParagraphStyle("RM", parent=styles["Normal"], fontName=font_name, fontSize=7.5, leading=10)
+    """The receipt as it was issued, on one 80 mm strip as long as its content."""
+    font = _ensure_font()
+    width = 80 * mm
+    margin = 4 * mm
+    inner = width - 2 * margin
+    base = getSampleStyleSheet()["Normal"]
+    head = ParagraphStyle("RT", parent=base, fontName=font, fontSize=10, leading=14, alignment=1)
+    text = ParagraphStyle("RM", parent=base, fontName=font, fontSize=7.5, leading=10.5)
+    small = ParagraphStyle("RS", parent=text, fontSize=6.5, leading=9, leftIndent=3 * mm)
+    right = ParagraphStyle("RR", parent=text, alignment=2)
+    centre = ParagraphStyle("RC", parent=text, alignment=1)
+    currency = str(snapshot.get("currency", "USD"))
 
-    story: list[Any] = [
-        Paragraph(str(snapshot.get("outlet_name", "ICT BMC Café")), title_st),
-    ]
+    def rows(pairs: list[tuple[Any, Any]], first: float, rule: bool = False) -> Table:
+        table = Table(pairs, colWidths=[inner * first, inner * (1 - first)])
+        style = [
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 1),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+        ]
+        if rule:
+            style += [("LINEABOVE", (0, 0), (-1, 0), 0.5, colors.black), ("LINEABOVE", (0, -1), (-1, -1), 0.5, colors.black)]
+        table.setStyle(TableStyle(style))
+        return table
+
+    story: list[Any] = [Paragraph(escape(str(snapshot.get("outlet_name", ""))), head)]
     if snapshot.get("outlet_name_km"):
-        story.append(Paragraph(str(snapshot["outlet_name_km"]), title_st))
+        story.append(Paragraph(escape(str(snapshot["outlet_name_km"])), head))
     if is_reprint:
-        story.append(Paragraph("<b>*** DUPLICATE REPRINT ***</b>", title_st))
-    story.append(Spacer(1, 2 * mm))
-    story.append(Paragraph(f"Receipt: <b>{receipt_no}</b>", meta_st))
-    story.append(Paragraph(f"Trading Date: {snapshot.get('business_date', '')} · Channel: {snapshot.get('channel', '')}", meta_st))
+        story.append(Paragraph("*** DUPLICATE REPRINT ***", head))
+    story += [
+        Spacer(1, 2 * mm),
+        Paragraph(f"Receipt: {escape(receipt_no)}", text),
+        Paragraph(f"Trading date: {escape(str(snapshot.get('business_date', '')))} · {escape(str(snapshot.get('channel', '')).replace('_', ' '))}", text),
+    ]
     if snapshot.get("pickup_no"):
-        story.append(Paragraph(f"Pickup Code: <b>{snapshot['pickup_no']}</b>", meta_st))
+        story.append(Paragraph(f"Pickup code: {escape(str(snapshot['pickup_no']))}", text))
+    if snapshot.get("share_of"):
+        story.append(Paragraph(f"Share of bill {escape(str(snapshot['share_of']))} ({currency} {escape(str(snapshot.get('share_of_total', '')))})", text))
     story.append(Spacer(1, 2 * mm))
 
-    cur = snapshot.get("currency", "USD")
-    totals_data = [
-        ["Subtotal", f"{cur} {snapshot.get('subtotal', '0.00')}"],
-        ["Discount", f"- {cur} {snapshot.get('discount', '0.00')}"],
-        ["Service", f"{cur} {snapshot.get('service', '0.00')}"],
-        ["Tax", f"{cur} {snapshot.get('tax', '0.00')}"],
-        ["Total Paid", f"{cur} {snapshot.get('total', '0.00')}"],
-    ]
-    t_tbl = Table(totals_data, colWidths=[38 * mm, 32 * mm])
-    t_tbl.setStyle(
-        TableStyle(
-            [
-                ("FONTNAME", (0, 0), (-1, -1), font_name),
-                ("FONTSIZE", (0, 0), (-1, -1), 8),
-                ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-                ("LINEABOVE", (0, 0), (-1, 0), 0.5, colors.black),
-                ("LINEBELOW", (0, -1), (-1, -1), 0.8, colors.black),
-            ]
-        )
-    )
-    story.append(t_tbl)
-    story.append(Spacer(1, 2 * mm))
+    for line in snapshot.get("lines", []):
+        name = f"{line.get('quantity', '1')} × {line.get('label_en', '')} {line.get('size_code') or ''}".strip()
+        amount = "Free" if line.get("complimentary") else str(line.get("gross", ""))
+        story.append(rows([(Paragraph(escape(name), text), Paragraph(escape(amount), right))], 0.76))
+        details = [str(line[k]) for k in ("label_km",) if line.get(k)] + [str(o) for o in line.get("options", []) if o]
+        if details:
+            story.append(Paragraph(escape(" · ".join(details)), small))
+    story.append(Spacer(1, 1.5 * mm))
+
+    totals = [("Subtotal", snapshot.get("subtotal"))]
+    if float(snapshot.get("discount") or 0):
+        totals.append(("Discount", f"-{snapshot['discount']}"))
+    totals += [("Service", snapshot.get("service")), ("Tax", snapshot.get("tax")), (f"Total {currency}", snapshot.get("total"))]
+    story.append(rows([(Paragraph(label, text), Paragraph(escape(str(value or "0.00")), right)) for label, value in totals], 0.6, rule=True))
     for t in snapshot.get("tenders", []):
-        story.append(
-            Paragraph(
-                f"Tender: {str(t.get('method', '')).upper()} ({t.get('currency', cur)}) · Applied {t.get('applied')} · Change {t.get('change', '0.00')}",
-                meta_st,
-            )
-        )
-    doc.build(story)
+        method = f"{str(t.get('method', '')).upper()} ({t.get('currency', currency)})"
+        change = f", change {t['change']}" if float(t.get("change") or 0) else ""
+        story.append(Paragraph(escape(f"Paid {method}: {currency} {t.get('applied')}{change}"), text))
+    for key in ("footer_en", "footer_km"):
+        if snapshot.get(key):
+            story += [Spacer(1, 1.5 * mm), Paragraph(escape(str(snapshot[key])), centre)]
+
+    height = sum(f.wrap(inner, 10000 * mm)[1] + f.getSpaceBefore() + f.getSpaceAfter() for f in story) + 2 * margin + 12 * mm
+    buf = io.BytesIO()
+    SimpleDocTemplate(
+        buf,
+        pagesize=(width, max(height, 80 * mm)),
+        leftMargin=margin - 6,
+        rightMargin=margin - 6,
+        topMargin=margin,
+        bottomMargin=margin,
+        title=f"Receipt {receipt_no}",
+    ).build(story)
     return buf.getvalue()

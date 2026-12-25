@@ -36,6 +36,7 @@ CONTROL_ACCOUNTS: dict[str, str] = {
     "103": "Partner receivable",
     "130": "Inventory",
     "201": "Supplier payable",
+    "301": "Opening balances",
     "400": "Menu sales",
     "501": "Food and beverage cost",
     "502": "Platform fee",

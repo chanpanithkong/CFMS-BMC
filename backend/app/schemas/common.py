@@ -57,7 +57,6 @@ def serialize_model(obj: Any, exclude: set[str] | None = None) -> dict[str, Any]
         val = getattr(obj, key)
         if isinstance(val, Decimal):
             # Keep clean string/float-compatible decimal representation without binary drift
-            norm = val.normalize()
             out[key] = float(val)
             out[f"{key}_str"] = format(val, "f")
         elif isinstance(val, (uuid.UUID, datetime, date)):

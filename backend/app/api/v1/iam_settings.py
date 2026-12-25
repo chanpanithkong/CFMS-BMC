@@ -1,18 +1,19 @@
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from decimal import Decimal
 import json
-import os
 from pathlib import Path
 from typing import Any
 import uuid
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, Depends, Query
 from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.auth import check_password_strength, revoke_sessions
 from app.api.v1.crud_helpers import check_row_version, entity_history_response, paginate_query
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import Base, get_db
 from app.core.deps import CurrentUserContext, get_current_user, require_permission
 from app.core.exceptions import AppError
 from app.core.rbac import DEFAULT_RBAC_MATRIX, MODULES, PERMISSION_ACTIONS, PERMISSION_CATALOGUE, ROLE_DEFINITIONS
@@ -38,6 +39,50 @@ from app.services.common import record_audit_event
 from app.services.storage_service import check_minio_health
 
 router = APIRouter(tags=["M01 IAM, Settings & System"])
+
+ROLE_CODES = {r["code"] for r in ROLE_DEFINITIONS}
+
+
+def _check_outlet_settings(zone: str, cutoff: str, currency: str, *policies: str) -> None:
+    try:
+        ZoneInfo(zone)
+        time.fromisoformat(cutoff)
+    except (ValueError, OSError, KeyError) as exc:
+        raise AppError(422, "INVALID_OUTLET_SETTINGS", "Enter a valid time zone and a cutoff time such as 04:00.") from exc
+    if currency not in {"USD", "KHR"}:
+        raise AppError(422, "INVALID_OUTLET_SETTINGS", "The currency is USD or KHR.")
+    if any(p not in {"prepay", "postpay"} for p in policies):
+        raise AppError(422, "INVALID_OUTLET_SETTINGS", "The payment policy is prepay or postpay.")
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+async def _new_grant(db: AsyncSession, ctx: CurrentUserContext, user_id: Any, outlet_id: Any, role_code: Any, valid_from: Any = None, valid_until: Any = None) -> Grant:
+    """FR-007 / FR-008: a known role for a known person at a known outlet, for a period that makes sense."""
+    uid, oid, role = uuid.UUID(str(user_id)), uuid.UUID(str(outlet_id)), str(role_code).upper()
+    if role not in ROLE_CODES:
+        raise AppError(422, "INVALID_ROLE", f"Unknown role '{role}'.")
+    if (await db.execute(select(User.id).where(User.id == uid))).first() is None:
+        raise AppError(404, "USER_NOT_FOUND", "User not found.")
+    if (await db.execute(select(Outlet.id).where(Outlet.id == oid))).first() is None:
+        raise AppError(404, "OUTLET_NOT_FOUND", "Outlet not found.")
+    start, end = _parse_time(valid_from) or datetime.now(timezone.utc), _parse_time(valid_until)
+    if valid_from and end is not None and end <= start:
+        raise AppError(422, "INVALID_PERIOD", "The role must end after it starts.")
+    grant = Grant(tenant_id=ctx.tenant_id, created_by=ctx.user.id, user_id=uid, outlet_id=oid, role_code=role, valid_from=start, valid_until=end, active=True)
+    db.add(grant)
+    await db.flush()
+    return grant
+
+
+def _protect_own_admin_role(ctx: CurrentUserContext, grant: Grant) -> None:
+    if grant.user_id == ctx.user.id and grant.role_code == "ADM":
+        raise AppError(409, "OWN_ADMIN_ROLE", "Another administrator must change your own administrator role.")
 
 
 # ─── Outlets (API-IAM-001..006) ────────────────────────────────────────────
@@ -86,6 +131,7 @@ async def create_outlet(
         counter_service_policy=str(payload.get("counter_service_policy") or "prepay"),
         table_service_policy=str(payload.get("table_service_policy") or "postpay"),
     )
+    _check_outlet_settings(outlet.zone, outlet.trading_cutoff, outlet.base_currency, outlet.counter_service_policy, outlet.table_service_policy)
     db.add(outlet)
     await db.flush()
     # Auto-grant creator ADM & LEAD on the newly created outlet
@@ -128,6 +174,7 @@ async def update_outlet(
     for f in ("name", "name_km", "zone", "trading_cutoff", "base_currency", "address", "phone", "counter_service_policy", "table_service_policy", "active"):
         if f in payload and payload[f] is not None:
             setattr(outlet, f, payload[f])
+    _check_outlet_settings(outlet.zone, outlet.trading_cutoff, outlet.base_currency, outlet.counter_service_policy, outlet.table_service_policy)
     outlet.row_version += 1
     outlet.updated_by = ctx.user.id
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "OUTLET_UPDATED", str(outlet.id), {"before": before, "after": serialize_model(outlet)}, outlet_id=outlet.id)
@@ -151,6 +198,7 @@ async def activate_outlet(
         outlet.trading_cutoff = str(payload["trading_cutoff"])
     if payload.get("zone"):
         outlet.zone = str(payload["zone"])
+    _check_outlet_settings(outlet.zone, outlet.trading_cutoff, outlet.base_currency)
     outlet.active = True
     outlet.row_version += 1
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "OUTLET_ACTIVATED", str(outlet.id), serialize_model(outlet), outlet_id=outlet.id)
@@ -193,6 +241,8 @@ async def create_terminal(
     db: AsyncSession = Depends(get_db),
 ):
     oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    if (await db.execute(select(Outlet.id).where(Outlet.id == oid, Outlet.active.is_(True)))).first() is None:
+        raise AppError(409, "INVALID_OUTLET", "Target outlet is missing or inactive.")
     tcode = str(payload.get("terminal_code") or "").strip().upper()
     if not tcode:
         raise AppError(422, "VALIDATION_ERROR", "terminal_code is required.")
@@ -349,7 +399,8 @@ async def create_user(
     ).scalar_one_or_none()
     if dup:
         raise AppError(409, "DUPLICATE_USER", f"User '{lname}' already exists.")
-    raw_pw = str(payload.get("password") or "Staff@2026!")
+    raw_pw = str(payload.get("password") or "")
+    check_password_strength(raw_pw)
     usr = User(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -359,23 +410,15 @@ async def create_user(
         email=str(payload.get("email") or f"{lname}@ictbmc-cafe.com.kh"),
         password_hash=hash_password(raw_pw),
         enabled=bool(payload.get("enabled", True)),
-        mfa_enabled=bool(payload.get("mfa_enabled", False)),
+        # Staff turn this on themselves, by pairing their own authenticator.
+        mfa_enabled=False,
         discount_ceiling=Decimal(str(payload.get("discount_ceiling", "1.00"))),
         default_outlet_id=uuid.UUID(str(payload["default_outlet_id"])) if payload.get("default_outlet_id") else ctx.active_outlet_id,
     )
     db.add(usr)
     await db.flush()
     if payload.get("role_code") and (payload.get("outlet_id") or usr.default_outlet_id):
-        db.add(
-            Grant(
-                tenant_id=ctx.tenant_id,
-                created_by=ctx.user.id,
-                user_id=usr.id,
-                outlet_id=uuid.UUID(str(payload.get("outlet_id") or usr.default_outlet_id)),
-                role_code=str(payload["role_code"]).upper(),
-                active=True,
-            )
-        )
+        await _new_grant(db, ctx, usr.id, payload.get("outlet_id") or usr.default_outlet_id, payload["role_code"])
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "USER_CREATED", str(usr.id), serialize_model(usr))
     await db.commit()
     return ok(serialize_model(usr))
@@ -407,16 +450,38 @@ async def update_user(
     if not usr:
         raise AppError(404, "NOT_FOUND", "User not found.")
     check_row_version(usr, payload)
-    for f in ("full_name", "full_name_km", "email", "enabled", "mfa_enabled"):
+    for f in ("full_name", "full_name_km", "email"):
         if f in payload and payload[f] is not None:
             setattr(usr, f, payload[f])
+    if payload.get("enabled") is False and usr.enabled:
+        _refuse_own_account(ctx, usr)
+        usr.enabled = False
+        await revoke_sessions(db, usr.id)
+    elif payload.get("enabled") is True and not usr.enabled:
+        usr.enabled, usr.disable_reason, usr.failed_attempts, usr.locked_until = True, None, 0, None
+    if payload.get("mfa_enabled") is True and not usr.mfa_enabled:
+        raise AppError(422, "MFA_NEEDS_PAIRING", "Staff turn on two-factor sign-in themselves, on their account page.")
+    if payload.get("mfa_enabled") is False and usr.mfa_enabled:
+        # A lost phone: the person signs in again and pairs a new one.
+        _refuse_own_account(ctx, usr)
+        usr.mfa_enabled, usr.totp_secret = False, None
+        await revoke_sessions(db, usr.id)
+        await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "MFA_RESET", str(usr.id), {"login_name": usr.login_name})
     if "discount_ceiling" in payload and payload["discount_ceiling"] is not None:
         usr.discount_ceiling = Decimal(str(payload["discount_ceiling"]))
     if payload.get("password"):
+        check_password_strength(str(payload["password"]))
         usr.password_hash = hash_password(str(payload["password"]))
+        await revoke_sessions(db, usr.id, keep=ctx.session_id)
+        await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "PASSWORD_RESET", str(usr.id), {"login_name": usr.login_name})
     usr.row_version += 1
     await db.commit()
     return ok(serialize_model(usr))
+
+
+def _refuse_own_account(ctx: CurrentUserContext, usr: User) -> None:
+    if usr.id == ctx.user.id:
+        raise AppError(409, "OWN_ACCOUNT", "Another administrator must do this for your own account.")
 
 
 @router.post("/users/{user_id}/disable")
@@ -430,23 +495,19 @@ async def disable_user(
     usr = (await db.execute(select(User).where(User.id == user_id, User.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not usr:
         raise AppError(404, "NOT_FOUND", "User not found.")
-    now = datetime.now(timezone.utc)
+    _refuse_own_account(ctx, usr)
     usr.enabled = False
     usr.disable_reason = str(payload.get("reason") or "Account suspended by administrator")
     usr.row_version += 1
 
-    sessions = (
-        await db.execute(select(AuthSession).where(AuthSession.user_id == usr.id, AuthSession.revoked_at.is_(None)))
-    ).scalars().all()
-    for s in sessions:
-        s.revoked_at = now
+    ended = await revoke_sessions(db, usr.id)
     await record_audit_event(
         db,
         ctx.tenant_id,
         ctx.user.login_name,
         "USER_SUSPENDED",
         str(usr.id),
-        {"reason": usr.disable_reason, "revoked_sessions": len(sessions)},
+        {"reason": usr.disable_reason, "revoked_sessions": ended},
     )
     await db.commit()
     return ok(serialize_model(usr))
@@ -486,24 +547,12 @@ async def create_grant(
     ctx: CurrentUserContext = Depends(require_permission("iam.grants:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    uid = uuid.UUID(str(payload["user_id"]))
-    oid = uuid.UUID(str(payload["outlet_id"]))
-    rc = str(payload["role_code"]).upper()
-    vf = datetime.fromisoformat(str(payload["valid_from"]).replace("Z", "+00:00")) if payload.get("valid_from") else datetime.now(timezone.utc)
-    vu = datetime.fromisoformat(str(payload["valid_until"]).replace("Z", "+00:00")) if payload.get("valid_until") else None
-    g = Grant(
-        tenant_id=ctx.tenant_id,
-        created_by=ctx.user.id,
-        user_id=uid,
-        outlet_id=oid,
-        role_code=rc,
-        valid_from=vf,
-        valid_until=vu,
-        active=bool(payload.get("active", True)),
+    g = await _new_grant(
+        db, ctx, payload["user_id"], payload["outlet_id"], payload["role_code"], payload.get("valid_from"), payload.get("valid_until")
     )
-    db.add(g)
-    await db.flush()
-    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "GRANT_CREATED", str(g.id), serialize_model(g), outlet_id=oid)
+    if payload.get("active") is False:
+        g.active = False
+    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "GRANT_CREATED", str(g.id), serialize_model(g), outlet_id=g.outlet_id)
     await db.commit()
     return ok(serialize_model(g))
 
@@ -531,10 +580,15 @@ async def update_grant(
     if not g:
         raise AppError(404, "NOT_FOUND", "Grant not found.")
     check_row_version(g, payload)
+    _protect_own_admin_role(ctx, g)
     if "role_code" in payload and payload["role_code"]:
         g.role_code = str(payload["role_code"]).upper()
+        if g.role_code not in ROLE_CODES:
+            raise AppError(422, "INVALID_ROLE", f"Unknown role '{g.role_code}'.")
     if "valid_until" in payload:
-        g.valid_until = datetime.fromisoformat(str(payload["valid_until"]).replace("Z", "+00:00")) if payload["valid_until"] else None
+        g.valid_until = _parse_time(payload["valid_until"])
+        if g.valid_until and g.valid_until <= (g.valid_from if g.valid_from.tzinfo else g.valid_from.replace(tzinfo=timezone.utc)):
+            raise AppError(422, "INVALID_PERIOD", "The role must end after it starts.")
     if "active" in payload and payload["active"] is not None:
         g.active = bool(payload["active"])
     g.row_version += 1
@@ -552,8 +606,11 @@ async def assign_grant(
     g = (await db.execute(select(Grant).where(Grant.id == grant_id, Grant.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not g:
         raise AppError(404, "NOT_FOUND", "Grant not found.")
-    if payload.get("valid_until"):
-        g.valid_until = datetime.fromisoformat(str(payload["valid_until"]).replace("Z", "+00:00"))
+    if not g.active or "valid_until" in payload:
+        # A new period replaces the one that ended when the role was revoked.
+        g.valid_until = _parse_time(payload.get("valid_until"))
+        if g.valid_until and g.valid_until <= datetime.now(timezone.utc):
+            raise AppError(422, "INVALID_PERIOD", "The role must end in the future.")
     g.active = True
     g.row_version += 1
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "GRANT_ASSIGNED", str(g.id), serialize_model(g), outlet_id=g.outlet_id)
@@ -571,6 +628,7 @@ async def revoke_grant(
     g = (await db.execute(select(Grant).where(Grant.id == grant_id, Grant.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not g:
         raise AppError(404, "NOT_FOUND", "Grant not found.")
+    _protect_own_admin_role(ctx, g)
     g.active = False
     g.revoke_reason = str(payload.get("reason") or "Grant revoked")
     g.valid_until = datetime.now(timezone.utc)
@@ -604,6 +662,8 @@ async def update_tenant_profile(
     db: AsyncSession = Depends(get_db),
 ):
     tenant = (await db.execute(select(Tenant).where(Tenant.id == ctx.tenant_id))).scalar_one()
+    if payload.get("require_admin_2fa") and not ctx.mfa_verified:
+        raise AppError(409, "MFA_SETUP_FIRST", "Set up two-factor sign-in for yourself first; otherwise you lock yourself out.")
     for f in (
         "name",
         "name_km",
@@ -624,10 +684,18 @@ async def update_tenant_profile(
             setattr(tenant, f, payload[f])
     if "usd_to_khr_rate" in payload and payload["usd_to_khr_rate"] is not None:
         rate = Decimal(str(payload["usd_to_khr_rate"]))
-        tenant.usd_to_khr_rate = rate
-        db.add(FxRate(tenant_id=ctx.tenant_id, created_by=ctx.user.id, from_currency="USD", to_currency="KHR", rate=rate, published=True))
+        if rate <= 0:
+            raise AppError(422, "INVALID_RATE", "The exchange rate must be more than zero.")
+        if rate != Decimal(str(tenant.usd_to_khr_rate)):
+            if not ctx.can("PAY", "approve"):
+                raise AppError(403, "PERMISSION_DENIED", "Finance publishes a new exchange rate (Payments, Exchange rates).")
+            tenant.usd_to_khr_rate = rate
+            db.add(FxRate(tenant_id=ctx.tenant_id, created_by=ctx.user.id, from_currency="USD", to_currency="KHR", rate=rate, published=True))
     if "cashier_discount_ceiling" in payload and payload["cashier_discount_ceiling"] is not None:
         tenant.cashier_discount_ceiling = Decimal(str(payload["cashier_discount_ceiling"]))
+        if tenant.cashier_discount_ceiling < 0:
+            raise AppError(422, "INVALID_AMOUNT", "The discount ceiling cannot be negative.")
+    _check_outlet_settings(tenant.default_zone, tenant.trading_cutoff, tenant.base_currency)
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "TENANT_PROFILE_UPDATED", str(tenant.id), serialize_model(tenant))
     await db.commit()
     return ok(serialize_model(tenant))
@@ -682,7 +750,11 @@ async def update_role_permissions(
     db: AsyncSession = Depends(get_db),
 ):
     rc = role_code.upper()
+    if rc not in ROLE_CODES:
+        raise AppError(422, "INVALID_ROLE", f"Unknown role '{rc}'.")
     modules_payload: dict[str, dict[str, bool]] = payload.get("modules") or payload
+    if rc == "ADM" and not all((modules_payload.get("IAM") or {"view": True, "update": True}).get(a, True) for a in ("view", "update")):
+        raise AppError(409, "ADMIN_ACCESS_REQUIRED", "Administrators must keep access to this page.")
     existing = (
         await db.execute(
             select(RolePermission).where(RolePermission.tenant_id == ctx.tenant_id, RolePermission.role_code == rc)
@@ -709,6 +781,13 @@ async def update_role_permissions(
     return await get_rbac_matrix(ctx, db)
 
 
+def _my_notifications(ctx: CurrentUserContext) -> tuple[Any, ...]:
+    return (
+        (Notification.outlet_id == ctx.active_outlet_id) | (Notification.outlet_id.is_(None)),
+        (Notification.user_id == ctx.user.id) | (Notification.user_id.is_(None)),
+    )
+
+
 @router.get("/notifications")
 async def list_notifications(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     rows = (
@@ -716,7 +795,7 @@ async def list_notifications(ctx: CurrentUserContext = Depends(get_current_user)
             select(Notification)
             .where(
                 Notification.tenant_id == ctx.tenant_id,
-                (Notification.outlet_id == ctx.active_outlet_id) | (Notification.outlet_id.is_(None)),
+                *_my_notifications(ctx),
             )
             .order_by(Notification.created_at.desc())
             .limit(30)
@@ -730,7 +809,7 @@ async def list_notifications(ctx: CurrentUserContext = Depends(get_current_user)
 async def mark_all_notifications_read(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     rows = (
         await db.execute(
-            select(Notification).where(Notification.tenant_id == ctx.tenant_id, Notification.is_read.is_(False))
+            select(Notification).where(*_my_notifications(ctx), Notification.is_read.is_(False))
         )
     ).scalars().all()
     for r in rows:
@@ -746,7 +825,7 @@ async def mark_notification_read(
     db: AsyncSession = Depends(get_db),
 ):
     n = (
-        await db.execute(select(Notification).where(Notification.id == notification_id, Notification.tenant_id == ctx.tenant_id))
+        await db.execute(select(Notification).where(Notification.id == notification_id, *_my_notifications(ctx)))
     ).scalar_one_or_none()
     if n:
         n.is_read = True
@@ -755,7 +834,7 @@ async def mark_notification_read(
 
 
 @router.get("/system/health")
-async def system_health_dashboard(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def system_health_dashboard(ctx: CurrentUserContext = Depends(require_permission("IAM", "view")), db: AsyncSession = Depends(get_db)):
     counts = {}
     for label, model in [
         ("outlets", Outlet),
@@ -802,7 +881,7 @@ async def system_health_dashboard(ctx: CurrentUserContext = Depends(get_current_
                 for s in seqs
             ],
             "integrations": {
-                "POSTGRES": {"online": True, "tables": 72},
+                "POSTGRES": {"online": True, "tables": len(Base.metadata.tables)},
                 "MINIO": minio_status,
                 "PG_BACKUP": {
                     "online": len(backup_files) > 0 or backup_dir.exists(),
@@ -810,7 +889,10 @@ async def system_health_dashboard(ctx: CurrentUserContext = Depends(get_current_
                     "latest": backup_files[0] if backup_files else None,
                     "retention_days": 14,
                 },
-                "KHQR_ADAPTER": {"online": True, "mode": "authenticated_hmac_webhook"},
+                "KHQR_ADAPTER": {
+                    "online": bool(settings.PAYMENT_WEBHOOK_SECRET),
+                    "mode": "simulation" if settings.PAYMENT_TEST_MODE else ("signed_webhook" if settings.PAYMENT_WEBHOOK_SECRET else "not_connected"),
+                },
             },
             "backups": backup_files,
         }
@@ -819,7 +901,7 @@ async def system_health_dashboard(ctx: CurrentUserContext = Depends(get_current_
 
 @router.get("/system/backup/export")
 async def export_logical_backup(
-    ctx: CurrentUserContext = Depends(require_permission("IAM", "view")),
+    ctx: CurrentUserContext = Depends(require_permission("IAM", "export", require_2fa=True)),
     db: AsyncSession = Depends(get_db),
 ):
     outlets = (await db.execute(select(Outlet).where(Outlet.tenant_id == ctx.tenant_id))).scalars().all()
@@ -835,6 +917,8 @@ async def export_logical_backup(
         "charges": [serialize_model(c) for c in charges],
         "ingredients": [serialize_model(i) for i in ings],
     }
+    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "DATA_EXPORTED", "logical_backup", {"menu_items": len(items), "ingredients": len(ings)})
+    await db.commit()
     body = json.dumps(snapshot, indent=2).encode("utf-8")
     return Response(
         content=body,

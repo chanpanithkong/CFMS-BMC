@@ -8,22 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError
 from app.models.bil_pay_fin import (
-    CashEntry,
     Check,
     CheckLine,
-    FxRate,
-    PaymentEvent,
     Receipt,
-    Refund,
-    Shift,
-    Split,
     Tender,
 )
 from app.models.flr_ord_kds import (
-    DiningTable,
     Order,
     OrderLine,
-    SeatAllocation,
     Station,
     TableSession,
     Ticket,
@@ -53,7 +45,6 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     PointEvent,
     Recipe,
     UsageEvent,
-    Waste,
 )
 from app.services.common import (
     compute_trading_date,
@@ -125,6 +116,11 @@ async def resolve_effective_variant_price(
         )
     ).scalars().all()
 
+    return price_from_books(books, variant, ts)
+
+
+def price_from_books(books: list[PriceBook], variant: Variant, ts: datetime) -> Decimal:
+    """First effective book by priority that lists the size; otherwise the price on the size itself."""
     for pb in books:
         vf = _as_utc(pb.valid_from)
         vu = _as_utc(pb.valid_until)
@@ -163,18 +159,25 @@ async def validate_item_channel_availability(
     if allowed_outlets and outlet.code not in allowed_outlets:
         raise AppError(422, "OUTLET_UNAVAILABLE", f"Item '{menu_item.label_en}' is not offered at outlet {outlet.code} (FR-017).")
 
-    start_hhmm = avail.get("start_time")
-    end_hhmm = avail.get("end_time")
-    if start_hhmm and end_hhmm:
-        ts = _as_utc(at_time) or datetime.now(timezone.utc)
-        local_t = ts.astimezone(ZoneInfo(outlet.zone or "Asia/Phnom_Penh")).strftime("%H:%M")
-        # Half-open daily schedule [start_time, end_time)
-        if not (start_hhmm <= local_t < end_hhmm):
-            raise AppError(
-                422,
-                "SCHEDULE_WINDOW_CLOSED",
-                f"Item '{menu_item.label_en}' is only available {start_hhmm}–{end_hhmm} local time (FR-017 / AC-017).",
-            )
+    if not within_daily_schedule(avail, outlet, at_time):
+        raise AppError(
+            422,
+            "SCHEDULE_WINDOW_CLOSED",
+            f"Item '{menu_item.label_en}' is only available {avail['start_time']}–{avail['end_time']} local time (FR-017 / AC-017).",
+        )
+
+
+def within_daily_schedule(availability: dict[str, Any], outlet: Outlet, at_time: datetime | None = None) -> bool:
+    """Half-open daily window [start_time, end_time) on the outlet's clock; an end before the start runs past midnight."""
+    start_hhmm = availability.get("start_time")
+    end_hhmm = availability.get("end_time")
+    if not (start_hhmm and end_hhmm):
+        return True
+    ts = _as_utc(at_time) or datetime.now(timezone.utc)
+    local_t = ts.astimezone(ZoneInfo(outlet.zone or "Asia/Phnom_Penh")).strftime("%H:%M")
+    if start_hhmm <= end_hhmm:
+        return start_hhmm <= local_t < end_hhmm
+    return local_t >= start_hhmm or local_t < end_hhmm
 
 
 async def resolve_active_recipe(
@@ -195,6 +198,10 @@ async def resolve_active_recipe(
             .order_by(Recipe.revision.desc())
         )
     ).scalars().all()
+    return effective_recipe(recipes, ts)
+
+
+def effective_recipe(recipes: list[Recipe], ts: datetime) -> Recipe | None:
     for r in recipes:
         vf = _as_utc(r.valid_from)
         vu = _as_utc(r.valid_until)
@@ -203,7 +210,7 @@ async def resolve_active_recipe(
         if vu and ts >= vu:
             continue
         return r
-    return recipes[0] if recipes else None
+    return None
 
 
 async def validate_and_resolve_options(
@@ -280,8 +287,10 @@ def distribute_exact_minor_units(total_amount: Decimal, weights: list[Decimal]) 
 
     shares: list[Decimal] = []
     allocated = Decimal("0.00")
+    # The last share with a weight takes the remainder, so a zero-value share never receives a stray cent.
+    last_idx = max(i for i in range(n) if weights[i] > Decimal("0"))
     for idx in range(n):
-        if idx == n - 1:
+        if idx == last_idx:
             shares.append(q_money(target - allocated, "0.01"))
         else:
             raw_share = (target * weights[idx] / total_w).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
@@ -302,6 +311,18 @@ async def recalculate_check(
     """
     if check.status in {"settled", "closed", "split"}:
         raise AppError(409, "CHECK_LOCKED", "Cannot recalculate a settled, split, or closed check (TS-086).")
+
+    if check.parent_id is not None:
+        # A split child holds a committed share of its parent; only the payment position can change.
+        applied = (
+            await db.execute(
+                select(func.coalesce(func.sum(Tender.applied), 0)).where(Tender.check_id == check.id, Tender.status == "applied")
+            )
+        ).scalar_one()
+        check.paid_total = q_money(applied, "0.01")
+        check.balance_due = max(Decimal("0.00"), q_money(Decimal(str(check.total)) - check.paid_total, "0.01"))
+        await db.flush()
+        return check
 
     ts = _as_utc(eval_time) or datetime.now(timezone.utc)
     order = (await db.execute(select(Order).where(Order.id == check.order_id))).scalar_one()
@@ -437,8 +458,11 @@ async def recalculate_check(
                 eligible_drink_units += Decimal(str(cl.quantity))
 
     # Promotional offers in half-open window [starts_at, ends_at) (FR-021, FR-022)
+    # Stacking policy: an EXCLUSIVE offer never combines with another one, the rest add up; the guest gets the better result.
     promo_discount = Decimal("0.00")
     applied_offer_codes: list[str] = []
+    stackable: list[tuple[str, Decimal]] = []
+    exclusive: list[tuple[str, Decimal]] = []
     if apply_offers and check.parent_id is None:
         offers = (
             await db.execute(
@@ -475,10 +499,13 @@ async def recalculate_check(
                 if elig.get("discount_type") == "percent":
                     rem_base = subtotal - sum(line_override_disc, Decimal("0.00"))
                     off_amt = q_money(rem_base * Decimal(str(off.amount)) / Decimal("100"), "0.01")
-                promo_discount += off_amt
-                applied_offer_codes.append(off.code)
-                if off.stacking_code == "EXCLUSIVE":
-                    break
+                (exclusive if off.stacking_code == "EXCLUSIVE" else stackable).append((off.code, off_amt))
+        promo_discount = sum((amt for _, amt in stackable), Decimal("0.00"))
+        applied_offer_codes = [code for code, _ in stackable]
+        if exclusive:
+            best_code, best_amt = max(exclusive, key=lambda o: o[1])
+            if best_amt >= promo_discount:
+                promo_discount, applied_offer_codes = best_amt, [best_code]
 
     remaining_after_ov = [max(Decimal("0.00"), g - d) for g, d in zip(line_gross_list, line_override_disc)]
     max_promo = sum(remaining_after_ov, Decimal("0.00"))
@@ -532,7 +559,7 @@ async def recalculate_check(
         await db.execute(
             select(func.coalesce(func.sum(Tender.applied), 0)).where(
                 Tender.check_id == check.id,
-                Tender.status.in_(["verified", "applied"]),
+                Tender.status == "applied",
             )
         )
     ).scalar_one()
@@ -552,6 +579,7 @@ async def recalculate_check(
         "inclusive_tax": str(inclusive_tax_amt),
         "exclusive_tax": str(exclusive_tax_amt),
         "service_charge": str(service_amt),
+        "apply_offers": apply_offers,
     }
     if paid_dec > Decimal("0") and check.balance_due > Decimal("0"):
         check.status = "partially_paid"
@@ -589,7 +617,7 @@ async def submit_order_to_stations(
         if not checks:
             raise AppError(409, "PREPAY_REQUIRED", "Prepay order requires a calculated and settled check before firing (FR-043).")
         for chk in checks:
-            if chk.status != "settled" or Decimal(str(chk.balance_due)) > Decimal("0"):
+            if chk.status not in {"settled", "closed"} or Decimal(str(chk.balance_due)) > Decimal("0"):
                 raise AppError(
                     409,
                     "PREPAY_BALANCE_UNSETTLED",
@@ -666,7 +694,8 @@ async def submit_order_to_stations(
                             "label_km": comp_item.label_km,
                             "size_code": comp_var.size_code,
                             "recipe_id": str(comp_recipe.id) if comp_recipe else None,
-                            "options": (ol.option_snapshot or {}).get("options", []),
+                            # The guest's options apply to one component, otherwise an extra shot would be issued twice.
+                            "options": (ol.option_snapshot or {}).get("options", []) if comp_spec.get("accepts_options", idx_c == 0) else [],
                             "note": ol.note,
                             "dietary_flagged": ol.dietary_flagged,
                             "amended": ol.sent_revision > 0,
@@ -774,7 +803,8 @@ async def submit_order_to_stations(
 
     order.send_revision = next_rev
     order.order_version += 1
-    if order.status == "open":
+    if order.status in {"open", "fulfilled"}:
+        # A further round on an open table bill puts the order back into production.
         order.status = "submitted"
     order.row_version += 1
 
@@ -799,6 +829,8 @@ async def submit_order_to_stations(
                     state="preparing",
                 )
             )
+        elif pq.state != "preparing":
+            pq.state, pq.ready_at, pq.collected_at = "preparing", None, None
 
     await record_audit_event(
         db,
@@ -832,6 +864,10 @@ async def start_ticket_item_and_issue_recipe(
     - Allocates FEFO eligible lots in the outlet (excluding quarantined & expired lots).
     - Rolls back if any ingredient has insufficient eligible stock.
     """
+    # Two devices pressing start at once are serialised on the item row, so the second one sees the first one's issue.
+    await db.execute(
+        select(TicketItem).where(TicketItem.id == ticket_item.id).with_for_update().execution_options(populate_existing=True)
+    )
     ticket = (await db.execute(select(Ticket).where(Ticket.id == ticket_item.ticket_id))).scalar_one()
     if ticket.requires_note_ack and ticket.acknowledged_at is None:
         raise AppError(
@@ -864,7 +900,8 @@ async def start_ticket_item_and_issue_recipe(
     ol = (await db.execute(select(OrderLine).where(OrderLine.id == ticket_item.line_id))).scalar_one()
     order = (await db.execute(select(Order).where(Order.id == ol.order_id))).scalar_one()
     outlet = (await db.execute(select(Outlet).where(Outlet.id == ticket.outlet_id))).scalar_one()
-    today_bdate = order.business_date or compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff)
+    # Stock leaves on the day it is prepared; an order opened yesterday must not use a lot that expired today.
+    today_bdate = max(order.business_date, compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff))
 
     display_meta = ticket_item.item_display or {}
     recipe_id_str = display_meta.get("recipe_id") or (str(ol.recipe_id) if ol.recipe_id else None)
@@ -897,7 +934,7 @@ async def start_ticket_item_and_issue_recipe(
             req_by_ing[ing.id] = {"qty": prev["qty"] + needed, "component_id": comp.id}
 
     # Apply option ingredient deltas: substitutions ('replace') first, additions ('add') second (Section 10.4)
-    options_snap = display_meta.get("options") or (ol.option_snapshot or {}).get("options", [])
+    options_snap = display_meta["options"] if "options" in display_meta else (ol.option_snapshot or {}).get("options", [])
 
     async def _find_ing(ref_id: str | None, ref_sku: str | None) -> Ingredient | None:
         if ref_id:
@@ -985,9 +1022,12 @@ async def start_ticket_item_and_issue_recipe(
             )
         ).scalars().all() if loc_ids else []
 
-        # Filter out expired lots (FR-084) and sort FEFO: earliest expiry (None last), received_at, lot_code, id (FR-083)
+        # Leave out expired and not yet released lots (FR-084); sort FEFO: earliest expiry (None last), received_at, lot_code, id (FR-083)
+        now_ts = datetime.now(timezone.utc)
         eligible_lots = [
-            l for l in lots if l.expiry is None or l.expiry >= today_bdate
+            l
+            for l in lots
+            if (l.expiry is None or l.expiry >= today_bdate) and (l.eligible_from is None or _as_utc(l.eligible_from) <= now_ts)
         ]
         eligible_lots.sort(
             key=lambda l: (
@@ -1147,7 +1187,7 @@ async def finalize_settled_check(
             await db.execute(
                 select(Tender).where(
                     Tender.check_id == check.id,
-                    Tender.status.in_(["verified", "applied"]),
+                    Tender.status == "applied",
                 )
             )
         ).scalars().all()
@@ -1177,6 +1217,7 @@ async def finalize_settled_check(
                 }
                 for t in tenders
             ],
+            **await _receipt_lines(db, check),
         }
         existing_rcp = Receipt(
             tenant_id=check.tenant_id,
@@ -1219,56 +1260,15 @@ async def finalize_settled_check(
                 )
             )
 
-    # Loyalty points award once per check (FR-107, FR-108, FR-109, TS-050, TS-051)
     if order.customer_id is not None:
-        award_key = f"loyalty:award:{check.id}"
-        existing_pt = (
-            await db.execute(
-                select(PointEvent).where(
-                    PointEvent.tenant_id == check.tenant_id,
-                    PointEvent.event_key == award_key,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing_pt is None:
-            rule = (
-                await db.execute(
-                    select(LoyaltyRule)
-                    .where(LoyaltyRule.tenant_id == check.tenant_id, LoyaltyRule.published.is_(True))
-                    .order_by(LoyaltyRule.version.desc())
-                )
-            ).scalars().first()
-            if rule is not None:
-                # FR-108: Exclude service charge and tax when rule specifies net food value
-                net_food = Decimal(str(check.subtotal)) - Decimal(str(check.discount))
-                inc_tax = Decimal(str((check.pricing_snapshot or {}).get("inclusive_tax", "0")))
-                eligible_spend = max(Decimal("0"), net_food - inc_tax) if rule.exclude_service_and_tax else Decimal(str(check.total))
-                if eligible_spend >= Decimal(str(rule.minimum_spend)):
-                    raw_pts = eligible_spend * Decimal(str(rule.points_per_unit))
-                    pts = int(raw_pts.to_integral_value(rounding=ROUND_FLOOR if rule.rounding_mode == "floor" else ROUND_HALF_UP))
-                    if pts > 0:
-                        cust = (await db.execute(select(Customer).where(Customer.id == order.customer_id))).scalar_one_or_none()
-                        if cust:
-                            cust.points_balance += pts
-                            db.add(
-                                PointEvent(
-                                    tenant_id=check.tenant_id,
-                                    created_by=actor_id,
-                                    customer_id=cust.id,
-                                    check_id=check.id,
-                                    points=pts,
-                                    event_type="award",
-                                    event_key=award_key,
-                                    rule_id=rule.id,
-                                )
-                            )
+        await award_check_points(db, check, order.customer_id, actor_id)
 
     # Balanced double-entry accounting journal (FR-127, EX-02)
     tenders_all = (
         await db.execute(
             select(Tender).where(
                 Tender.check_id == check.id,
-                Tender.status.in_(["verified", "applied"]),
+                Tender.status == "applied",
             )
         )
     ).scalars().all()
@@ -1312,17 +1312,127 @@ async def finalize_settled_check(
                 parent_chk.status = "closed"
                 parent_chk.balance_due = Decimal("0.00")
                 parent_chk.row_version += 1
-            if order.session_id:
-                sess = (await db.execute(select(TableSession).where(TableSession.id == order.session_id))).scalar_one_or_none()
-                if sess and sess.status == "open":
-                    sess.status = "closed"
-                    sess.closed_at = datetime.now(timezone.utc)
-                    sess.row_version += 1
-    elif order.session_id:
-        sess = (await db.execute(select(TableSession).where(TableSession.id == order.session_id))).scalar_one_or_none()
-        if sess and sess.status == "open":
-            sess.status = "settled"
-            sess.row_version += 1
 
     await db.flush()
+    await release_session_if_paid(db, order, close_now=check.parent_id is not None)
+    await close_order_if_complete(db, order)
+    await db.flush()
     return existing_rcp
+
+
+async def award_check_points(db: AsyncSession, check: Check, customer_id: uuid.UUID, actor_id: uuid.UUID | None) -> PointEvent | None:
+    """FR-107..FR-109: points of a paid bill by the program version in force, once per bill."""
+    key = f"loyalty:award:{check.id}"
+    known = (await db.execute(select(PointEvent).where(PointEvent.tenant_id == check.tenant_id, PointEvent.event_key == key))).scalar_one_or_none()
+    if known is not None:
+        return known
+    rule = await active_loyalty_rule(db, check.tenant_id)
+    if rule is None:
+        return None
+    # FR-108: service charge and tax earn nothing when the program counts net food value.
+    inclusive_tax = Decimal(str((check.pricing_snapshot or {}).get("inclusive_tax", "0")))
+    net_food = Decimal(str(check.subtotal)) - Decimal(str(check.discount)) - inclusive_tax
+    spend = max(Decimal("0"), net_food) if rule.exclude_service_and_tax else Decimal(str(check.total))
+    if spend < Decimal(str(rule.minimum_spend)):
+        return None
+    rounding = ROUND_FLOOR if rule.rounding_mode == "floor" else ROUND_HALF_UP
+    points = int((spend * Decimal(str(rule.points_per_unit))).to_integral_value(rounding=rounding))
+    customer = await current_customer(db, customer_id)
+    if points <= 0 or customer is None:
+        return None
+    customer.points_balance += points
+    event = PointEvent(
+        tenant_id=check.tenant_id,
+        created_by=actor_id,
+        customer_id=customer.id,
+        check_id=check.id,
+        points=points,
+        event_type="award",
+        event_key=key,
+        rule_id=rule.id,
+    )
+    db.add(event)
+    return event
+
+
+async def active_loyalty_rule(db: AsyncSession, tenant_id: uuid.UUID) -> LoyaltyRule | None:
+    return (
+        await db.execute(
+            select(LoyaltyRule)
+            .where(LoyaltyRule.tenant_id == tenant_id, LoyaltyRule.published.is_(True), LoyaltyRule.effective_at <= datetime.now(timezone.utc))
+            .order_by(LoyaltyRule.version.desc())
+        )
+    ).scalars().first()
+
+
+async def current_customer(db: AsyncSession, customer_id: uuid.UUID) -> Customer | None:
+    """The profile that is in use now, following a merge."""
+    customer = (await db.execute(select(Customer).where(Customer.id == customer_id).with_for_update())).scalar_one_or_none()
+    while customer is not None and customer.merged_to is not None:
+        customer = (await db.execute(select(Customer).where(Customer.id == customer.merged_to).with_for_update())).scalar_one_or_none()
+    return customer
+
+
+async def _receipt_lines(db: AsyncSession, check: Check) -> dict[str, Any]:
+    """Item lines frozen on the receipt. A share of an equal or amount split shows the shared bill it belongs to."""
+    source_id = check.id
+    rows = (await db.execute(select(CheckLine).where(CheckLine.check_id == check.id).order_by(CheckLine.created_at.asc()))).scalars().all()
+    shared: dict[str, Any] = {}
+    if not rows and check.parent_id is not None:
+        source_id = check.parent_id
+        parent = (await db.execute(select(Check).where(Check.id == source_id))).scalar_one()
+        shared = {"share_of": parent.doc_no, "share_of_total": str(q_money(parent.total))}
+        rows = (await db.execute(select(CheckLine).where(CheckLine.check_id == source_id).order_by(CheckLine.created_at.asc()))).scalars().all()
+    lines: list[dict[str, Any]] = []
+    for cl in rows:
+        ol = (await db.execute(select(OrderLine).where(OrderLine.id == cl.line_id))).scalar_one()
+        variant = (await db.execute(select(Variant).where(Variant.id == ol.variant_id))).scalar_one()
+        item = (await db.execute(select(MenuItem).where(MenuItem.id == variant.item_id))).scalar_one()
+        lines.append(
+            {
+                "label_en": item.label_en,
+                "label_km": item.label_km,
+                "size_code": variant.size_code,
+                "quantity": format(Decimal(str(cl.quantity)).normalize(), "f"),
+                "options": [o.get("label_en") for o in (ol.option_snapshot or {}).get("options", [])],
+                "gross": str(q_money(cl.gross)),
+                "discount": str(q_money(cl.allocated_discount)),
+                "net": str(q_money(cl.net)),
+                "complimentary": bool(ol.is_comp),
+            }
+        )
+    return {"lines": lines, **shared}
+
+
+async def order_is_paid(db: AsyncSession, order: Order) -> bool:
+    roots = (await db.execute(select(Check).where(Check.order_id == order.id, Check.parent_id.is_(None)))).scalars().all()
+    return bool(roots) and all(c.status in {"settled", "closed"} for c in roots)
+
+
+async def release_session_if_paid(db: AsyncSession, order: Order, close_now: bool = False) -> None:
+    """FR-064: the table is free only when every order of the session that has items is paid."""
+    if not order.session_id:
+        return
+    sess = (await db.execute(select(TableSession).where(TableSession.id == order.session_id))).scalar_one_or_none()
+    if not sess or sess.status != "open":
+        return
+    orders = (await db.execute(select(Order).where(Order.session_id == sess.id, Order.status != "cancelled"))).scalars().all()
+    for o in orders:
+        if await order_is_paid(db, o):
+            continue
+        has_items = (
+            await db.execute(select(OrderLine.id).where(OrderLine.order_id == o.id, OrderLine.line_state != "voided").limit(1))
+        ).first()
+        if has_items:
+            return
+    sess.status = "closed" if close_now else "settled"
+    if close_now:
+        sess.closed_at = datetime.now(timezone.utc)
+    sess.row_version += 1
+
+
+async def close_order_if_complete(db: AsyncSession, order: Order) -> None:
+    """fulfilled -> closed once the food is handed over and the bill is paid."""
+    if order.status == "fulfilled" and await order_is_paid(db, order):
+        order.status = "closed"
+        order.row_version += 1

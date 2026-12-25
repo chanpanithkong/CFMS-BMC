@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     DEFAULT_ZONE: str = "Asia/Phnom_Penh"
     TRADING_CUTOFF: str = "04:00"
     STATION_ACK_SECONDS: int = 30
+    PENDING_TENDER_MINUTES: int = 5
     DEFAULT_USD_TO_KHR: float = 4000.0
     CASHIER_DISCOUNT_CEILING_USD: float = 1.00
 
@@ -33,6 +34,11 @@ class Settings(BaseSettings):
 
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:8080,http://127.0.0.1:3000,http://127.0.0.1:8080"
     AUTO_SEED: bool = True
+
+    # Shared secret of the payment provider's signed confirmations; empty means no provider is connected.
+    PAYMENT_WEBHOOK_SECRET: str = ""
+    # Lets staff press "Simulate provider confirmation" for demos and training. Never enable at a trading outlet.
+    PAYMENT_TEST_MODE: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

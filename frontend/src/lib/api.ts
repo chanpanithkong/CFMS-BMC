@@ -167,3 +167,18 @@ export function formatDualCurrency(usdAmount: number | string | null | undefined
   const num = Number(usdAmount ?? 0);
   return `${formatUSD(num)} · ${formatKHR(num * rate)}`;
 }
+
+
+/**
+ * Asks the demo system to play the payment provider's part for a pending QR payment.
+ * False means that no simulation is available here and the real confirmation is still to come.
+ */
+export async function confirmTestPayment(tenderId: string): Promise<boolean> {
+  try {
+    await apiFetch("/payment-events/simulate", { method: "POST", body: JSON.stringify({ tender_id: tenderId }) });
+    return true;
+  } catch (err) {
+    if (err instanceof ApiClientError && err.code === "TEST_MODE_OFF") return false;
+    throw err;
+  }
+}

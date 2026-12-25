@@ -26,11 +26,11 @@ import {
   Select,
   statusToTone,
 } from "@/components/ui";
-import { apiFetch, downloadFile, formatDualCurrency, formatKHR, formatUSD } from "@/lib/api";
+import { apiFetch, confirmTestPayment, downloadFile, formatDualCurrency, formatKHR, formatUSD } from "@/lib/api";
 import { useBarcodeScanner } from "@/lib/use-barcode-scanner";
 
 export default function QuickSaleWorkspacePage() {
-  const { user, activeOutlet, tenant, locale, tr, trStatus } = useAuth();
+  const { user, activeOutlet, tenant, locale, can, tr, trStatus } = useAuth();
   const fxRate = Number(tenant?.usd_to_khr_rate || 4000);
 
   const [channel, setChannel] = useState("takeaway");
@@ -72,7 +72,7 @@ export default function QuickSaleWorkspacePage() {
       const [catRes, tblRes, custRes] = await Promise.all([
         apiFetch(`/menu/catalog?channel=${channel}`),
         apiFetch("/dining-tables").catch(() => ({ items: [] })),
-        apiFetch("/customers").catch(() => ({ items: [] })),
+        can("CRM") ? apiFetch("/customers").catch(() => ({ items: [] })) : { items: [] },
       ]);
       setCatalog(catRes?.data || []);
       setTables(tblRes?.items || []);
@@ -266,6 +266,7 @@ export default function QuickSaleWorkspacePage() {
     setBanner(null);
     try {
       const amtNum = Number(payAmount);
+      let confirmed = true;
       if (payMethod === "cash") {
         await apiFetch("/tenders", {
           method: "POST",
@@ -278,31 +279,25 @@ export default function QuickSaleWorkspacePage() {
           }),
         });
       } else {
-        const ref = qrProviderRef.trim() || `KHQR-${Date.now()}`;
-        await apiFetch("/tenders", {
+        const tender = await apiFetch("/tenders", {
           method: "POST",
           body: JSON.stringify({
             check_id: activeCheck.id,
             method: "qr",
             currency: payCurrency,
             received: amtNum,
-            provider_ref: ref,
+            provider_ref: qrProviderRef.trim() || undefined,
           }),
         });
-        // Verify authenticated provider callback matching amount & currency (FR-067)
-        await apiFetch("/payment-events/ingest", {
-          method: "POST",
-          body: JSON.stringify({
-            provider_ref: ref,
-            event_key: `ev:${ref}`,
-            amount: amtNum,
-            currency: payCurrency,
-          }),
-        });
+        confirmed = await confirmTestPayment(tender.data.id);
       }
       await reloadOrderState(activeOrder.id);
       setPayOpen(false);
-      setBanner({ tone: "success", text: "Financial tender verified and applied to check." });
+      setBanner(
+        confirmed
+          ? { tone: "success", text: tr("Financial tender verified and applied to check.") }
+          : { tone: "info", text: tr("QR payment requested. The check is settled when the provider confirms, or when a supervisor verifies the reference.") }
+      );
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Payment failed" });
     } finally {
@@ -545,7 +540,7 @@ export default function QuickSaleWorkspacePage() {
                           ) : null}
                           {line.note ? (
                             <p className="khmer-safe mt-0.5 text-xs font-medium text-warning">
-                              Note: {line.note} {line.dietary_flagged ? "(Dietary Ack Required)" : ""}
+                              {tr("Note")}: {line.note} {line.dietary_flagged ? `(${tr("Dietary Ack Required")})` : ""}
                             </p>
                           ) : null}
                         </div>

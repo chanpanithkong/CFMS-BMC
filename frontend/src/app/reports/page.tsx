@@ -13,11 +13,12 @@ export default function ReportsAndJournalWorkspacePage() {
   const [catalog, setCatalog] = useState<any[]>([]);
   const [domainFilter, setDomainFilter] = useState("ALL");
   const [search, setSearch] = useState("");
-  const [selectedCode, setSelectedCode] = useState("RPT-01");
+  const [selectedCode, setSelectedCode] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [reportResult, setReportResult] = useState<any | null>(null);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
   // Double-entry Journal
   const [journals, setJournals] = useState<any[]>([]);
@@ -28,14 +29,18 @@ export default function ReportsAndJournalWorkspacePage() {
       apiFetch("/reports/catalog"),
       apiFetch("/journals?page_size=100").catch(() => ({ items: [], trial_balance: {} })),
     ]);
-    setCatalog(catRes?.data?.reports || []);
+    const reports: any[] = catRes?.data?.reports || [];
+    setCatalog(reports);
     setJournals(jRes?.items || []);
     setTrialBalance(jRes?.trial_balance || {});
+    return reports;
   }, []);
 
   const runSelectedReport = useCallback(
     async (code: string) => {
+      if (!code) return;
       setBusy(true);
+      setError("");
       try {
         const res = await apiFetch("/report-runs/run", {
           method: "POST",
@@ -47,8 +52,9 @@ export default function ReportsAndJournalWorkspacePage() {
           }),
         });
         setReportResult(res?.data?.snapshot || null);
-      } catch {
+      } catch (err: any) {
         setReportResult(null);
+        setError(err?.message || "The report could not be run");
       } finally {
         setBusy(false);
       }
@@ -57,10 +63,14 @@ export default function ReportsAndJournalWorkspacePage() {
   );
 
   useEffect(() => {
-    if (user) {
-      loadCatalogAndJournal();
-      runSelectedReport(selectedCode);
-    }
+    if (!user) return;
+    loadCatalogAndJournal()
+      .then((reports) => {
+        const code = reports.some((r) => r.code === selectedCode) ? selectedCode : reports[0]?.code || "";
+        setSelectedCode(code);
+        return runSelectedReport(code);
+      })
+      .catch((err: any) => setError(err?.message || "The report list could not be loaded"));
   }, [user, activeOutlet?.id, loadCatalogAndJournal]);
 
   const domains = useMemo(() => {
@@ -88,6 +98,15 @@ export default function ReportsAndJournalWorkspacePage() {
     if (dateFrom) qs.set("date_from", dateFrom);
     if (dateTo) qs.set("date_to", dateTo);
     return `/reports/${selectedCode}/export?${qs.toString()}`;
+  };
+
+  const exportReport = async (fmt: "pdf" | "xlsx") => {
+    setError("");
+    try {
+      await downloadFile(buildExportUrl(fmt), `${selectedCode.toLowerCase()}.${fmt}`);
+    } catch (err: any) {
+      setError(err?.message || "The export was refused");
+    }
   };
 
   return (
@@ -124,6 +143,10 @@ export default function ReportsAndJournalWorkspacePage() {
           </div>
         }
       />
+
+      {error ? (
+        <div className="khmer-safe rounded-2xl border border-danger/25 bg-danger-soft px-4 py-3 text-sm font-medium text-danger">{tr(error)}</div>
+      ) : null}
 
       {mode === "explorer" ? (
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
@@ -199,7 +222,8 @@ export default function ReportsAndJournalWorkspacePage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => downloadFile(buildExportUrl("pdf"), `${selectedCode.toLowerCase()}.pdf`)}
+                    disabled={!selectedCode}
+                    onClick={() => exportReport("pdf")}
                   >
                     <Download className="h-3.5 w-3.5" />
                     {tr("A4 PDF")}
@@ -207,7 +231,8 @@ export default function ReportsAndJournalWorkspacePage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => downloadFile(buildExportUrl("xlsx"), `${selectedCode.toLowerCase()}.xlsx`)}
+                    disabled={!selectedCode}
+                    onClick={() => exportReport("xlsx")}
                   >
                     <FileSpreadsheet className="h-3.5 w-3.5" />
                     {tr("Excel (.xlsx)")}

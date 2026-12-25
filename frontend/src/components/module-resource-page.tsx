@@ -23,13 +23,19 @@ import { apiFetch, formatUSD } from "@/lib/api";
 export interface FieldSpec {
   key: string;
   label: string;
-  type?: "text" | "number" | "select" | "json";
+  type?: "text" | "number" | "select" | "json" | "password";
   required?: boolean;
   defaultValue?: string;
   options?: { value: string; label: string }[];
   lookupEndpoint?: string;
   lookupLabelKey?: string;
+  /** Shown before the lookup label, for records whose name alone is not unique. */
+  lookupPrefixKey?: string;
 }
+
+/** The value that tells where a record is in its life, whatever the resource calls it. */
+const recordState = (row: any): string =>
+  String([row.status, row.state_code, row.state, row.outcome].find((v) => typeof v === "string") ?? "");
 
 export interface ActionSpec {
   label: string;
@@ -39,6 +45,14 @@ export interface ActionSpec {
   tone?: "primary" | "secondary" | "danger" | "success" | "outline";
   defaultBody?: Record<string, unknown>;
   requiresReason?: boolean;
+  /** Details the person has to enter before the action runs. */
+  prompts?: FieldSpec[];
+  /** Record states in which the action is offered; omit to offer it always. */
+  states?: string[];
+  /** Offered only while this flag on the record is false. */
+  unlessSet?: string;
+  /** The access the action needs; the default is execute. */
+  needs?: "approve" | "execute";
 }
 
 export interface ResourceConfig {
@@ -50,6 +64,8 @@ export interface ResourceConfig {
   createEndpoint?: string;
   columns: { key: string; label: string; isMoney?: boolean; isStatus?: boolean }[];
   createFields?: FieldSpec[];
+  /** Turns the form values into the request body when they do not map one to one. */
+  toBody?: (values: Record<string, unknown>) => Record<string, unknown>;
   rowActions?: ActionSpec[];
 }
 
@@ -120,7 +136,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "login_name", label: "Login Name", required: true },
       { key: "full_name", label: "Full Name (EN)", required: true },
       { key: "full_name_km", label: "Full Name (KM)" },
-      { key: "password", label: "Initial Password", required: true, defaultValue: "Staff@2026!" },
+      { key: "password", label: "Initial Password", required: true, type: "password" },
       { key: "discount_ceiling", label: "Discount Ceiling ($)", type: "number", defaultValue: "1.00" },
     ],
     rowActions: [{ label: "Suspend", pathSuffix: "disable", tone: "danger", requiresReason: true }],
@@ -391,8 +407,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "reason", label: "Reason", required: true, defaultValue: "Guest hospitality courtesy" },
     ],
     rowActions: [
-      { label: "Approve", pathSuffix: "approve", tone: "success" },
-      { label: "Reject", pathSuffix: "reject", tone: "danger", requiresReason: true },
+      { label: "Approve", pathSuffix: "approve", tone: "success", needs: "approve", states: ["pending"] },
+      { label: "Reject", pathSuffix: "reject", tone: "danger", requiresReason: true, needs: "approve", states: ["pending"] },
     ],
   },
 
@@ -487,8 +503,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Fire Stations", pathSuffix: "submit", tone: "primary" },
-      { label: "Cancel", pathSuffix: "cancel", tone: "danger", requiresReason: true },
+      { label: "Fire Stations", pathSuffix: "submit", tone: "primary", states: ["open", "submitted"] },
+      { label: "Cancel", pathSuffix: "cancel", tone: "danger", requiresReason: true, states: ["open", "submitted"] },
     ],
   },
   "ord/order-lines": {
@@ -575,8 +591,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Acknowledge", pathSuffix: "acknowledge", tone: "outline" },
-      { label: "Mark Ready", pathSuffix: "ready", tone: "success" },
+      { label: "Acknowledge", pathSuffix: "acknowledge", tone: "outline", states: ["queued"] },
+      { label: "Mark Ready", pathSuffix: "ready", tone: "success", states: ["acknowledged", "preparing"] },
     ],
   },
   "kds/ticket-items": {
@@ -593,9 +609,9 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "state_code", label: "State", isStatus: true },
     ],
     rowActions: [
-      { label: "Start Prep", pathSuffix: "start", tone: "primary" },
-      { label: "Finish Ready", pathSuffix: "finish", tone: "success" },
-      { label: "Cancel / Dispose", pathSuffix: "cancel", tone: "danger", requiresReason: true },
+      { label: "Start Prep", pathSuffix: "start", tone: "primary", states: ["queued"] },
+      { label: "Finish Ready", pathSuffix: "finish", tone: "success", states: ["preparing"] },
+      { label: "Cancel / Dispose", pathSuffix: "cancel", tone: "danger", requiresReason: true, states: ["queued", "preparing", "ready"] },
     ],
   },
   "kds/remakes": {
@@ -612,7 +628,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     ],
     createFields: [
       { key: "ticket_item_id", label: "Ticket Item", required: true, lookupEndpoint: "/ticket-items", lookupLabelKey: "attempt_key" },
-      { key: "reason", label: "Remake Reason", required: true, defaultValue: "Spilled at bar counter" },
+      { key: "reason", label: "Remake Reason", required: true },
     ],
     rowActions: [{ label: "Authorize Remake", pathSuffix: "authorize", tone: "primary" }],
   },
@@ -634,8 +650,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Recalculate", pathSuffix: "calculate", tone: "secondary" },
-      { label: "Close Check", pathSuffix: "close", tone: "outline" },
+      { label: "Recalculate", pathSuffix: "calculate", tone: "secondary", states: ["open"] },
+      { label: "Close Check", pathSuffix: "close", tone: "outline", states: ["open", "split"] },
     ],
   },
   "bil/check-lines": {
@@ -700,8 +716,15 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Authorize", pathSuffix: "authorize", tone: "secondary" },
-      { label: "Post", pathSuffix: "post", tone: "success", defaultBody: { verified: true } },
+      {
+        label: "Verify Reference",
+        pathSuffix: "authorize",
+        tone: "secondary",
+        needs: "approve",
+        states: ["pending", "uncertain"],
+        prompts: [{ key: "provider_ref", label: "Bank or Provider Reference", required: true }],
+      },
+      { label: "Post", pathSuffix: "post", tone: "success", states: ["verified"] },
     ],
   },
   "pay/payment-events": {
@@ -718,7 +741,16 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "outcome", label: "Outcome", isStatus: true },
       { key: "resolution_code", label: "Resolution" },
     ],
-    rowActions: [{ label: "Reconcile", pathSuffix: "reconcile", tone: "secondary" }],
+    rowActions: [
+      {
+        label: "Reconcile",
+        pathSuffix: "reconcile",
+        tone: "secondary",
+        needs: "approve",
+        states: ["unmatched", "mismatch", "failed", "unapplied_funds"],
+        prompts: [{ key: "resolution_code", label: "Resolution", required: true }],
+      },
+    ],
   },
   "pay/refunds": {
     srsScreenId: "UI-PAY-03",
@@ -736,11 +768,25 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     createFields: [
       { key: "tender_id", label: "Captured Tender", required: true, lookupEndpoint: "/tenders", lookupLabelKey: "doc_no" },
       { key: "amount", label: "Refund Amount ($)", type: "number", required: true, defaultValue: "1.00" },
-      { key: "reason", label: "Refund Reason", required: true, defaultValue: "Customer overcharge adjustment" },
+      { key: "reason", label: "Refund Reason", required: true },
     ],
     rowActions: [
-      { label: "Approve", pathSuffix: "approve", tone: "secondary" },
-      { label: "Submit & Confirm", pathSuffix: "submit", tone: "success" },
+      { label: "Approve", pathSuffix: "approve", tone: "secondary", needs: "approve", states: ["requested"] },
+      {
+        label: "Submit & Confirm",
+        pathSuffix: "submit",
+        tone: "success",
+        states: ["approved"],
+        prompts: [{ key: "provider_ref", label: "Provider Refund Reference (not needed for cash)" }],
+      },
+      {
+        label: "Confirm With Reference",
+        pathSuffix: "reconcile",
+        tone: "secondary",
+        needs: "approve",
+        states: ["submitted", "uncertain"],
+        prompts: [{ key: "provider_ref", label: "Provider Refund Reference", required: true }],
+      },
     ],
   },
   "pay/fx-rates": {
@@ -761,7 +807,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "to_currency", label: "To Currency", required: true, defaultValue: "KHR" },
       { key: "rate", label: "Conversion Rate", type: "number", required: true, defaultValue: "4050" },
     ],
-    rowActions: [{ label: "Publish", pathSuffix: "publish", tone: "success" }],
+    rowActions: [{ label: "Publish", pathSuffix: "publish", tone: "success", needs: "approve", unlessSet: "published" }],
   },
 
   // M09 REC
@@ -779,14 +825,14 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     createFields: [
-      { key: "variant_id", label: "Menu Variant", lookupEndpoint: "/variants", lookupLabelKey: "label_en" },
+      { key: "variant_id", label: "Menu Variant", lookupEndpoint: "/variants", lookupLabelKey: "label_en", lookupPrefixKey: "item_label" },
       { key: "name", label: "Recipe Name", required: true, defaultValue: "Large Iced Latte v2" },
       { key: "servings", label: "Servings", type: "number", defaultValue: "1" },
       { key: "yield_unit", label: "Yield Unit", defaultValue: "drink" },
     ],
     rowActions: [
-      { label: "Publish (Retire Prior)", pathSuffix: "publish", tone: "success", defaultBody: { auto_retire_prior: true } },
-      { label: "Retire", pathSuffix: "retire", tone: "danger" },
+      { label: "Publish (Retire Prior)", pathSuffix: "publish", tone: "success", defaultBody: { auto_retire_prior: true }, states: ["draft"] },
+      { label: "Retire", pathSuffix: "retire", tone: "danger", states: ["published"] },
     ],
   },
   "rec/components": {
@@ -828,11 +874,10 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "recipe_id", label: "Batch Recipe", required: true, lookupEndpoint: "/recipes", lookupLabelKey: "name" },
       { key: "planned_yield", label: "Planned Yield", type: "number", defaultValue: "900" },
       { key: "actual_yield", label: "Actual Yield", type: "number", required: true, defaultValue: "900" },
-      { key: "total_cost", label: "Input Total Cost ($)", type: "number", defaultValue: "4.50" },
     ],
     rowActions: [
-      { label: "Post Batch", pathSuffix: "post", tone: "success" },
-      { label: "Reverse", pathSuffix: "reverse", tone: "danger", requiresReason: true },
+      { label: "Post Batch", pathSuffix: "post", tone: "success", states: ["draft"] },
+      { label: "Reverse", pathSuffix: "reverse", tone: "danger", requiresReason: true, states: ["posted"] },
     ],
   },
   "rec/usage-events": {
@@ -897,7 +942,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "current_qty", label: "Initial Base Quantity", type: "number", defaultValue: "1000" },
       { key: "unit_cost", label: "Cost per Base Unit ($)", type: "number", defaultValue: "0.012" },
     ],
-    rowActions: [{ label: "Quarantine Lot", pathSuffix: "quarantine", tone: "danger", requiresReason: true }],
+    rowActions: [{ label: "Quarantine Lot", pathSuffix: "quarantine", tone: "danger", requiresReason: true, states: ["eligible"] }],
   },
   "inv/movements": {
     srsScreenId: "UI-INV-03",
@@ -966,8 +1011,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "currency", label: "Currency", defaultValue: "USD" },
     ],
     rowActions: [
-      { label: "Approve", pathSuffix: "approve", tone: "success" },
-      { label: "Suspend", pathSuffix: "suspend", tone: "danger" },
+      { label: "Approve", pathSuffix: "approve", tone: "success", needs: "approve", unlessSet: "approved" },
+      { label: "Suspend", pathSuffix: "suspend", tone: "danger", requiresReason: true },
     ],
   },
   "pur/purchase-orders": {
@@ -984,9 +1029,9 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Submit", pathSuffix: "submit", tone: "secondary" },
-      { label: "Approve", pathSuffix: "approve", tone: "success" },
-      { label: "Close", pathSuffix: "close", tone: "outline" },
+      { label: "Submit", pathSuffix: "submit", tone: "secondary", states: ["draft"] },
+      { label: "Approve", pathSuffix: "approve", tone: "success", needs: "approve", states: ["submitted"] },
+      { label: "Close", pathSuffix: "close", tone: "outline", states: ["approved", "received"] },
     ],
   },
   "pur/goods-receipts": {
@@ -1003,8 +1048,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "status", label: "Status", isStatus: true },
     ],
     rowActions: [
-      { label: "Post GRN", pathSuffix: "post", tone: "success" },
-      { label: "Reverse", pathSuffix: "reverse", tone: "danger", requiresReason: true },
+      { label: "Post GRN", pathSuffix: "post", tone: "success", states: ["draft"] },
+      { label: "Reverse", pathSuffix: "reverse", tone: "danger", requiresReason: true, states: ["posted"] },
     ],
   },
   "pur/transfers": {
@@ -1019,10 +1064,18 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "to_id", label: "Destination Bin" },
       { key: "status", label: "Status", isStatus: true },
     ],
+    createFields: [
+      { key: "from_id", label: "Origin", required: true, lookupEndpoint: "/locations", lookupLabelKey: "location_code" },
+      { key: "to_id", label: "Destination", required: true, lookupEndpoint: "/locations", lookupLabelKey: "location_code" },
+      { key: "ingredient_id", label: "Ingredient", required: true, lookupEndpoint: "/ingredients", lookupLabelKey: "name" },
+      { key: "quantity", label: "Quantity in Base Units", type: "number", required: true },
+    ],
+    toBody: ({ ingredient_id, quantity, ...rest }) => ({ ...rest, lines: [{ ingredient_id, quantity }] }),
     rowActions: [
-      { label: "Dispatch", pathSuffix: "dispatch", tone: "primary" },
-      { label: "Receive Full", pathSuffix: "receive", tone: "success" },
-      { label: "Dispute", pathSuffix: "dispute", tone: "danger", requiresReason: true },
+      { label: "Dispatch", pathSuffix: "dispatch", tone: "primary", states: ["draft"] },
+      { label: "Receive Full", pathSuffix: "receive", tone: "success", states: ["dispatched"] },
+      { label: "Dispute", pathSuffix: "dispute", tone: "danger", requiresReason: true, states: ["dispatched"] },
+      { label: "Settle Dispute", pathSuffix: "receive", tone: "success", requiresReason: true, states: ["disputed"] },
     ],
   },
 
@@ -1047,7 +1100,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "unit_code", label: "Unit (g, ml, pcs)", required: true, defaultValue: "ml" },
       { key: "reason_code", label: "Spoilage Reason", required: true, defaultValue: "STEAMER_SPILL" },
     ],
-    rowActions: [{ label: "Approve", pathSuffix: "approve", tone: "success" }],
+    rowActions: [{ label: "Approve", pathSuffix: "approve", tone: "success", needs: "approve", unlessSet: "approved_by" }],
   },
   "cnt/counts": {
     srsScreenId: "UI-CNT-02",
@@ -1067,8 +1120,14 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "scope_code", label: "Scope", defaultValue: "END_OF_DAY_BAR" },
     ],
     rowActions: [
-      { label: "Freeze Snapshot", pathSuffix: "freeze", tone: "secondary" },
-      { label: "Close Count", pathSuffix: "close", tone: "outline" },
+      { label: "Freeze Snapshot", pathSuffix: "freeze", tone: "secondary", states: ["planned"] },
+      {
+        label: "Close Count",
+        pathSuffix: "close",
+        tone: "outline",
+        states: ["counted", "reviewed"],
+        prompts: [{ key: "review_note", label: "Review Note (needed when a variance stays unposted)" }],
+      },
     ],
   },
   "cnt/count-lines": {
@@ -1089,7 +1148,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     createFields: [
       { key: "count_id", label: "Frozen Count", required: true, lookupEndpoint: "/counts", lookupLabelKey: "doc_no" },
       { key: "ingredient_id", label: "Ingredient", required: true, lookupEndpoint: "/ingredients", lookupLabelKey: "name" },
-      { key: "counted_qty", label: "Observed Quantity", type: "number", required: true, defaultValue: "1945" },
+      { key: "counted_qty", label: "Observed Quantity", type: "number", required: true },
     ],
   },
   "cnt/adjustments": {
@@ -1110,8 +1169,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "reason_code", label: "Reason Code", required: true, defaultValue: "COUNT_VARIANCE" },
     ],
     rowActions: [
-      { label: "Approve", pathSuffix: "approve", tone: "secondary" },
-      { label: "Post Adjustment", pathSuffix: "post", tone: "success" },
+      { label: "Approve", pathSuffix: "approve", tone: "secondary", needs: "approve", states: ["requested"] },
+      { label: "Post Adjustment", pathSuffix: "post", tone: "success", states: ["approved"] },
     ],
   },
 
@@ -1156,7 +1215,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "points_per_unit", label: "Points per Whole USD", type: "number", defaultValue: "2" },
       { key: "minimum_spend", label: "Minimum Spend ($)", type: "number", defaultValue: "5.00" },
     ],
-    rowActions: [{ label: "Publish", pathSuffix: "publish", tone: "success" }],
+    rowActions: [{ label: "Publish", pathSuffix: "publish", tone: "success", needs: "approve", unlessSet: "published" }],
   },
   "crm/point-events": {
     srsScreenId: "UI-CRM-03",
@@ -1212,15 +1271,33 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "partner_code", label: "Partner" },
       { key: "external_ref", label: "External Ref" },
       { key: "promised_at", label: "Promised At" },
+      { key: "review_notes", label: "Needs Attention" },
       { key: "status", label: "Status", isStatus: true },
     ],
     createFields: [
       { key: "partner_code", label: "Partner Name", required: true, defaultValue: "GrabFood" },
-      { key: "external_ref", label: "External Reference", required: true, defaultValue: "EXT-2026-88" },
+      { key: "external_ref", label: "External Reference", required: true },
+      { key: "variant_id", label: "Menu Item", required: true, lookupEndpoint: "/variants", lookupLabelKey: "label_en", lookupPrefixKey: "item_label" },
+      { key: "quantity", label: "Quantity", type: "number", required: true, defaultValue: "1" },
+      { key: "options", label: "Option Codes (comma separated)" },
+      { key: "total", label: "Partner Total ($)", type: "number", required: true },
     ],
+    toBody: ({ variant_id, quantity, options, ...rest }) => ({
+      ...rest,
+      items: [
+        {
+          variant_id,
+          quantity,
+          options: String(options || "")
+            .split(",")
+            .map((code) => code.trim())
+            .filter(Boolean),
+        },
+      ],
+    }),
     rowActions: [
-      { label: "Accept & Fire", pathSuffix: "accept", tone: "success" },
-      { label: "Reject", pathSuffix: "reject", tone: "danger" },
+      { label: "Accept & Fire", pathSuffix: "accept", tone: "success", states: ["pending_review"] },
+      { label: "Reject", pathSuffix: "reject", tone: "danger", requiresReason: true, states: ["pending_review", "review_required"] },
     ],
   },
   "dlv/pickup-queue": {
@@ -1237,8 +1314,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "state", label: "State", isStatus: true },
     ],
     rowActions: [
-      { label: "Announce Ready", pathSuffix: "announce", tone: "primary" },
-      { label: "Confirm Collected", pathSuffix: "collect", tone: "success" },
+      { label: "Announce Ready", pathSuffix: "announce", tone: "primary", states: ["preparing"] },
+      { label: "Confirm Collected", pathSuffix: "collect", tone: "success", states: ["ready"] },
     ],
   },
   "dlv/dispatches": {
@@ -1254,9 +1331,21 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "proof_ref", label: "Proof Ref" },
       { key: "status", label: "Status", isStatus: true },
     ],
+    createFields: [
+      { key: "order_id", label: "Delivery Order", required: true, lookupEndpoint: "/orders", lookupLabelKey: "doc_no" },
+      { key: "delivery_address", label: "Delivery Address", required: true },
+      { key: "recipient_phone", label: "Recipient Phone" },
+      { key: "courier_ref", label: "Courier" },
+    ],
     rowActions: [
-      { label: "Release to Courier", pathSuffix: "release", tone: "primary" },
-      { label: "Confirm Delivered", pathSuffix: "complete", tone: "success" },
+      { label: "Release to Courier", pathSuffix: "release", tone: "primary", states: ["ready"] },
+      {
+        label: "Confirm Delivered",
+        pathSuffix: "complete",
+        tone: "success",
+        states: ["dispatched"],
+        prompts: [{ key: "proof_ref", label: "Proof of Delivery Reference", required: true }],
+      },
     ],
   },
   "dlv/partner-settlements": {
@@ -1275,11 +1364,19 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     ],
     createFields: [
       { key: "channel_order_id", label: "Channel Order", required: true, lookupEndpoint: "/channel-orders", lookupLabelKey: "external_ref" },
-      { key: "gross", label: "Gross Sales ($)", type: "number", required: true, defaultValue: "20.00" },
-      { key: "fee", label: "Platform Fee ($)", type: "number", required: true, defaultValue: "3.00" },
-      { key: "received", label: "Remitted Amount ($)", type: "number", defaultValue: "17.00" },
+      { key: "gross", label: "Gross Sales ($)", type: "number", required: true },
+      { key: "fee", label: "Platform Fee ($)", type: "number", required: true },
+      { key: "received", label: "Remitted Amount ($)", type: "number" },
     ],
-    rowActions: [{ label: "Reconcile", pathSuffix: "reconcile", tone: "secondary" }],
+    rowActions: [
+      {
+        label: "Reconcile",
+        pathSuffix: "reconcile",
+        tone: "secondary",
+        states: ["pending", "open", "exception"],
+        prompts: [{ key: "received", label: "Remitted Amount ($)", type: "number", required: true }],
+      },
+    ],
   },
 
   // M15 FIN
@@ -1325,7 +1422,16 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "disposition_note", label: "Disposition" },
       { key: "reviewed_by", label: "Reviewer" },
     ],
-    rowActions: [{ label: "Approve Variance Review", pathSuffix: "review", tone: "success" }],
+    rowActions: [
+      {
+        label: "Approve Variance Review",
+        pathSuffix: "review",
+        tone: "success",
+        needs: "approve",
+        unlessSet: "reviewed_by",
+        prompts: [{ key: "disposition_note", label: "Review Note" }],
+      },
+    ],
   },
   "fin/journals": {
     srsScreenId: "UI-FIN-04",
@@ -1375,7 +1481,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "source_ref", label: "Source Ref" },
       { key: "reviewed_by", label: "Reviewed By" },
     ],
-    rowActions: [{ label: "Mark Reviewed", pathSuffix: "review", tone: "secondary" }],
+    rowActions: [{ label: "Mark Reviewed", pathSuffix: "review", tone: "secondary", unlessSet: "reviewed_by" }],
   },
   "rpt/imports": {
     srsScreenId: "UI-RPT-03",
@@ -1410,8 +1516,8 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       },
     ],
     rowActions: [
-      { label: "Validate", pathSuffix: "validate", tone: "secondary" },
-      { label: "Commit Live", pathSuffix: "commit", tone: "success" },
+      { label: "Validate", pathSuffix: "validate", tone: "secondary", states: ["staged"] },
+      { label: "Commit Live", pathSuffix: "commit", tone: "success", states: ["validated"] },
     ],
   },
   "rpt/device-jobs": {
@@ -1428,8 +1534,10 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "acknowledged_at", label: "Acknowledged At" },
     ],
     rowActions: [
-      { label: "Dispatch", pathSuffix: "dispatch", tone: "secondary" },
-      { label: "Safe Retry", pathSuffix: "retry", tone: "primary" },
+      { label: "Dispatch", pathSuffix: "dispatch", tone: "secondary", states: ["queued"] },
+      { label: "Printed", pathSuffix: "dispatch", tone: "success", defaultBody: { outcome: "acknowledged" }, states: ["sent"] },
+      { label: "Not Printed", pathSuffix: "dispatch", tone: "danger", defaultBody: { outcome: "failed" }, states: ["sent"] },
+      { label: "Safe Retry", pathSuffix: "retry", tone: "primary", states: ["failed", "sent"] },
     ],
   },
 };
@@ -1462,6 +1570,11 @@ export function ModuleResourceExplorer({
   const [createOpen, setCreateOpen] = useState(initialRecordId === "new");
   const [formValues, setFormValues] = useState<Record<string, string>>({});
   const [lookups, setLookups] = useState<Record<string, { value: string; label: string }[]>>({});
+
+  // Action that waits for a reason or other details
+  const [pendingAction, setPendingAction] = useState<{ rowId: string; act: ActionSpec } | null>(null);
+  const [actionValues, setActionValues] = useState<Record<string, string>>({});
+  const [actionError, setActionError] = useState("");
 
   // Inspect & Audit History Modal
   const [inspected, setInspected] = useState<any | null>(null);
@@ -1502,7 +1615,9 @@ export function ModuleResourceExplorer({
           const items = lRes?.items || lRes?.data || [];
           const opts = items.map((it: any) => ({
             value: String(it.id),
-            label: String(it[f.lookupLabelKey || "name"] || it.doc_no || it.code || it.id),
+            label: [f.lookupPrefixKey ? it[f.lookupPrefixKey] : "", it[f.lookupLabelKey || "name"] || it.doc_no || it.code || it.id]
+              .filter(Boolean)
+              .join(" · "),
           }));
           fetchedLookups[f.key] = opts;
           if (!defaults[f.key] && opts[0]) defaults[f.key] = opts[0].value;
@@ -1545,7 +1660,9 @@ export function ModuleResourceExplorer({
     const body: Record<string, unknown> = {};
     for (const f of config.createFields || []) {
       const raw = formValues[f.key];
-      if (f.type === "number") body[f.key] = Number(raw);
+      if (f.type === "number") {
+        if (raw !== undefined && raw !== "") body[f.key] = Number(raw);
+      }
       else if (f.type === "json") {
         try {
           body[f.key] = JSON.parse(raw || "[]");
@@ -1560,22 +1677,38 @@ export function ModuleResourceExplorer({
     try {
       await apiFetch(config.createEndpoint || config.endpoint, {
         method: "POST",
-        body: JSON.stringify(body),
+        body: JSON.stringify(config.toBody ? config.toBody(body) : body),
       });
       setCreateOpen(false);
-      setBanner({ tone: "success", text: "Record created successfully." });
+      setBanner({ tone: "success", text: tr("Record created successfully.") });
       await loadList();
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Create failed" });
     }
   };
 
-  const executeRowAction = async (rowId: string, act: ActionSpec) => {
+  const actionFields = (act: ActionSpec): FieldSpec[] => [
+    ...(act.prompts || []),
+    ...(act.requiresReason ? [{ key: "reason", label: "Reason", required: true } as FieldSpec] : []),
+  ];
+
+  const startRowAction = (rowId: string, act: ActionSpec) => {
+    if (actionFields(act).length === 0) {
+      void executeRowAction(rowId, act, {});
+      return;
+    }
+    setActionValues({});
+    setActionError("");
+    setPendingAction({ rowId, act });
+  };
+
+  const executeRowAction = async (rowId: string, act: ActionSpec, values: Record<string, string>) => {
     if (!config) return;
     setBanner(null);
     const body: Record<string, unknown> = { ...(act.defaultBody || {}) };
-    if (act.requiresReason) {
-      body.reason = "Authorized operational action";
+    for (const f of actionFields(act)) {
+      const raw = (values[f.key] || "").trim();
+      if (raw) body[f.key] = f.type === "number" ? Number(raw) : raw;
     }
     try {
       const url = act.collectionAction
@@ -1585,13 +1718,16 @@ export function ModuleResourceExplorer({
         method: "POST",
         body: JSON.stringify(body),
       });
-      setBanner({ tone: "success", text: `${act.label} completed.` });
+      setPendingAction(null);
+      setBanner({ tone: "success", text: `${tr(act.label)}: ${tr("completed")}` });
       await loadList();
       if (inspected?.id === rowId) {
         await inspectRecord(rowId);
       }
     } catch (err: any) {
-      setBanner({ tone: "danger", text: err?.message || `${act.label} blocked` });
+      const text = err?.message || tr("The action could not be completed.");
+      if (actionFields(act).length > 0) setActionError(text);
+      else setBanner({ tone: "danger", text });
     }
   };
 
@@ -1616,6 +1752,14 @@ export function ModuleResourceExplorer({
   }
 
   const canCreate = Boolean(config.createFields?.length) && (can(config.moduleCode, "create") || can(config.moduleCode, "execute"));
+
+  const actionsFor = (row: any): ActionSpec[] =>
+    (config.rowActions || []).filter(
+      (act) =>
+        can(config.moduleCode, act.needs || "execute") &&
+        (!act.states || act.states.includes(recordState(row))) &&
+        !(act.unlessSet && row[act.unlessSet])
+    );
 
   const formatCellDisplay = (val: unknown): React.ReactNode => {
     if (val === null || val === undefined || val === "") return "—";
@@ -1756,12 +1900,12 @@ export function ModuleResourceExplorer({
                           <Eye className="h-3.5 w-3.5" />
                           {tr("Inspect")}
                         </Button>
-                        {(config.rowActions || []).map((act) => (
+                        {actionsFor(row).map((act) => (
                           <Button
-                            key={act.pathSuffix}
+                            key={act.label}
                             variant={act.tone || "outline"}
                             size="xs"
-                            onClick={() => executeRowAction(row.id, act)}
+                            onClick={() => startRowAction(row.id, act)}
                           >
                             <Play className="h-3 w-3" />
                             {tr(act.label)}
@@ -1795,7 +1939,7 @@ export function ModuleResourceExplorer({
           setCreateOpen(false);
           if (initialRecordId === "new") router.replace(`/${moduleSlug}/${resourceSlug}`);
         }}
-        title={`New ${config.title}`}
+        title={`${tr("New")} · ${tr(config.title)}`}
         subtitle="Complete the fields below to save a new record"
       >
         <form onSubmit={handleCreateSubmit} className="space-y-4">
@@ -1816,7 +1960,7 @@ export function ModuleResourceExplorer({
                 />
               ) : (
                 <Input
-                  type={f.type === "number" ? "number" : "text"}
+                  type={f.type === "number" || f.type === "password" ? f.type : "text"}
                   step={f.type === "number" ? "any" : undefined}
                   value={formValues[f.key] || ""}
                   onChange={(e) => setFormValues({ ...formValues, [f.key]: e.target.value })}
@@ -1832,6 +1976,48 @@ export function ModuleResourceExplorer({
             <Button type="submit">{tr("Save")}</Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Reason or details for an action */}
+      <Modal
+        open={Boolean(pendingAction)}
+        onClose={() => setPendingAction(null)}
+        title={pendingAction?.act.label || ""}
+        subtitle="What you enter here is kept in the activity history"
+      >
+        {pendingAction ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void executeRowAction(pendingAction.rowId, pendingAction.act, actionValues);
+            }}
+            className="space-y-4"
+          >
+            {actionError ? (
+              <div className="khmer-safe rounded-xl border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">{actionError}</div>
+            ) : null}
+            {actionFields(pendingAction.act).map((f) => (
+              <div key={f.key}>
+                <FieldLabel required={f.required}>{f.label}</FieldLabel>
+                <Input
+                  type={f.type === "number" ? "number" : "text"}
+                  step={f.type === "number" ? "any" : undefined}
+                  value={actionValues[f.key] || ""}
+                  onChange={(e) => setActionValues({ ...actionValues, [f.key]: e.target.value })}
+                  required={f.required}
+                />
+              </div>
+            ))}
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setPendingAction(null)}>
+                {tr("Cancel")}
+              </Button>
+              <Button type="submit" variant={pendingAction.act.tone || "primary"}>
+                {tr(pendingAction.act.label)}
+              </Button>
+            </div>
+          </form>
+        ) : null}
       </Modal>
 
       {/* Record Detail & Audit History Modal */}

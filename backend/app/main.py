@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
@@ -10,14 +11,25 @@ from app.core.config import settings
 from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.exceptions import register_exception_handlers
 import app.models  # noqa: F401
+from app.services.housekeeping import run_checks
 from app.services.seed import seed_initial_data
+
+logger = logging.getLogger("cfms")
 
 
 async def _housekeeping_worker(stop_event: asyncio.Event) -> None:
-    """Background housekeeping loop monitoring unacknowledged KDS tickets & pending tenders (NFR-38, NFR-39)."""
+    """Looks for unacknowledged tickets and unconfirmed payments, and once a day for stock differences (NFR-38..NFR-40)."""
+    stock_checked_on = None
     while not stop_event.is_set():
+        today = datetime.now(timezone.utc).date()
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+            async with AsyncSessionLocal() as session:
+                await run_checks(session, with_stock=stock_checked_on != today)
+            stock_checked_on = today
+        except Exception:
+            logger.exception("Housekeeping check failed; it runs again shortly.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=15.0)
         except asyncio.TimeoutError:
             pass
 

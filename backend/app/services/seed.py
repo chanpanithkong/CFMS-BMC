@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1045,9 +1045,11 @@ async def seed_initial_data(db: AsyncSession) -> dict[str, str]:
     db.add_all(
         [
             DocumentSequence(tenant_id=tenant.id, outlet_code="PP01", doc_type="PICKUP", period_key=bdate.isoformat(), current_value=17),
-            DocumentSequence(tenant_id=tenant.id, outlet_code="PP01", doc_type="RCP", period_key=str(bdate.year), current_value=17),
-            DocumentSequence(tenant_id=tenant.id, outlet_code="PP01", doc_type="ORD", period_key=str(bdate.year), current_value=17),
-            DocumentSequence(tenant_id=tenant.id, outlet_code="PP01", doc_type="CHK", period_key=str(bdate.year), current_value=17),
+        ]
+        # Every number used by the demo records is reserved, so new documents continue after them.
+        + [
+            DocumentSequence(tenant_id=tenant.id, outlet_code="PP01", doc_type=doc_type, period_key=str(bdate.year), current_value=last)
+            for doc_type, last in {"RCP": 17, "ORD": 18, "CHK": 17, "SHF": 1, "TND": 2, "TKT": 2, "SES": 1, "PO": 1, "GRN": 1, "DSP": 1}.items()
         ]
     )
 

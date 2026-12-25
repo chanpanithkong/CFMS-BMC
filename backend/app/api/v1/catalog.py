@@ -1,26 +1,28 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 import uuid
 from fastapi import APIRouter, Body, Depends, Header, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.crud_helpers import check_row_version, entity_history_response, paginate_query
+from app.api.v1.crud_helpers import apply_outlet_scope, check_row_version, entity_history_response, paginate_query, target_outlet_id
 from app.core.database import get_db
 from app.core.deps import CurrentUserContext, get_current_user, require_permission
 from app.core.exceptions import AppError
 from app.models.bil_pay_fin import Check
-from app.models.flr_ord_kds import Order, OrderLine, Station
+from app.models.flr_ord_kds import OrderLine, Station
 from app.models.iam_mnu_prc import Charge, MenuItem, ModifierGroup, Offer, Option, Outlet, Override, PriceBook, Variant
-from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Recipe
 from app.schemas.common import ok, serialize_model
 from app.services.common import check_idempotency, q_money, record_audit_event, save_idempotency
+from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Recipe
 from app.services.pos_engine import (
+    effective_recipe,
+    price_from_books,
     recalculate_check,
     resolve_active_recipe,
-    resolve_effective_variant_price,
     validate_no_overlapping_price_book,
+    within_daily_schedule,
 )
 
 router = APIRouter(tags=["M02 Menu & M03 Pricing"])
@@ -34,6 +36,56 @@ def _parse_dt(val: Any, default: datetime | None = None) -> datetime | None:
     return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
 
 
+def _require_not_negative(value: Any, field: str) -> Decimal:
+    amount = Decimal(str(value))
+    if amount < Decimal("0"):
+        raise AppError(422, "NEGATIVE_AMOUNT", f"{field} cannot be negative.")
+    return amount
+
+
+def _check_prices(prices: dict[str, Any]) -> None:
+    for key, value in prices.items():
+        _require_not_negative(value, f"price for {key}")
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def _check_period(start: datetime | None, end: datetime | None) -> None:
+    if start and end and _utc(end) <= _utc(start):
+        raise AppError(422, "INVALID_PERIOD", "The end must be after the start.")
+
+
+def _check_offer(off: Offer) -> None:
+    _check_period(off.starts_at, off.ends_at)
+    if Decimal(str(off.amount)) <= Decimal("0"):
+        raise AppError(422, "INVALID_AMOUNT", "The offer amount must be more than zero.")
+    if (off.eligibility or {}).get("discount_type") == "percent" and Decimal(str(off.amount)) > Decimal("100"):
+        raise AppError(422, "INVALID_AMOUNT", "A percentage offer cannot exceed 100.")
+
+
+def _check_charge(ch: Charge) -> None:
+    if ch.charge_type not in {"service", "tax"} or ch.tax_mode not in {"inclusive", "exclusive"}:
+        raise AppError(422, "INVALID_CHARGE", "A charge is 'service' or 'tax', and 'inclusive' or 'exclusive'.")
+    if not Decimal("0") <= Decimal(str(ch.rate)) <= Decimal("1"):
+        raise AppError(422, "INVALID_RATE", "The rate is a fraction between 0 and 1; 5% is 0.05.")
+
+
+def _line_gross(ol: OrderLine) -> Decimal:
+    """Unit price with its options, times the billed quantity."""
+    options = sum(
+        (Decimal(str(o.get("price_delta", 0))) * Decimal(str(o.get("quantity", 1))) for o in (ol.option_snapshot or {}).get("options", [])),
+        Decimal("0"),
+    )
+    return q_money((Decimal(str(ol.unit_price)) + options) * Decimal(str(ol.billable_qty)))
+
+
+def _require_override_view(ctx: CurrentUserContext) -> None:
+    if not (ctx.can("PRC", "view") or ctx.can_view_bills):
+        raise AppError(403, "PERMISSION_DENIED", "Insufficient permission to inspect overrides.")
+
+
 # ─── Fast POS Menu Tree & Barcode Lookup (NFR-03, FR-009..FR-019) ──────────
 
 @router.get("/menu/catalog")
@@ -43,7 +95,8 @@ async def get_pos_menu_catalog(
     ctx: CurrentUserContext = Depends(require_permission("mnu.menu_items:V")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = outlet_id or ctx.active_outlet_id
+    oid = target_outlet_id(ctx, {"outlet_id": outlet_id})
+    now = datetime.now(timezone.utc)
     outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one_or_none() if oid else None
     items = (
         await db.execute(
@@ -79,6 +132,22 @@ async def get_pos_menu_catalog(
     for v in variants:
         vars_by_item.setdefault(v.item_id, []).append(v)
 
+    # Loaded once for the whole menu; one query per size would make a 300-item menu slow (NFR-03)
+    books = (
+        await db.execute(
+            select(PriceBook)
+            .where(PriceBook.outlet_id == oid, PriceBook.channel == channel, PriceBook.published.is_(True))
+            .order_by(PriceBook.priority.desc())
+        )
+    ).scalars().all()
+    recipes_by_variant: dict[uuid.UUID, list[Recipe]] = {}
+    for r in (
+        await db.execute(
+            select(Recipe).where(Recipe.variant_id.is_not(None), Recipe.status == "published").order_by(Recipe.revision.desc())
+        )
+    ).scalars():
+        recipes_by_variant.setdefault(r.variant_id, []).append(r)
+
     catalog: list[dict[str, Any]] = []
     for itm in items:
         avail = itm.availability or {}
@@ -86,15 +155,13 @@ async def get_pos_menu_catalog(
             continue
         if outlet and avail.get("outlet_codes") and outlet.code not in avail["outlet_codes"]:
             continue
+        if outlet and not within_daily_schedule(avail, outlet, now):
+            continue
         v_list = []
         for v in vars_by_item.get(itm.id, []):
             vd = serialize_model(v)
-            if oid:
-                eff = await resolve_effective_variant_price(db, ctx.tenant_id, oid, channel, v.currency, v)
-                vd["effective_price"] = float(eff)
-            else:
-                vd["effective_price"] = float(v.price)
-            rec = await resolve_active_recipe(db, ctx.tenant_id, v.id)
+            vd["effective_price"] = float(price_from_books([b for b in books if b.currency == v.currency], v, now))
+            rec = effective_recipe(recipes_by_variant.get(v.id, []), now)
             vd["recipe_id"] = str(rec.id) if rec else None
             vd["recipe_name"] = rec.name if rec else None
             v_list.append(vd)
@@ -139,8 +206,10 @@ async def create_menu_item(
 ):
     sku = str(payload.get("sku") or "").strip().upper()
     label_en = str(payload.get("label_en") or "").strip()
-    label_km = str(payload.get("label_km") or label_en).strip()
-    if not sku or not label_en or not payload.get("station_id"):
+    label_km = str(payload.get("label_km") or "").strip()
+    active = bool(payload.get("active", True))
+    # A draft may wait for its Khmer name, an item on sale may not (FR-009).
+    if not sku or not label_en or not payload.get("station_id") or (active and not label_km):
         raise AppError(422, "VALIDATION_ERROR", "sku, label_en, label_km, and station_id are required (FR-009).")
     dup = (await db.execute(select(MenuItem).where(MenuItem.tenant_id == ctx.tenant_id, MenuItem.sku == sku))).scalar_one_or_none()
     if dup:
@@ -157,7 +226,7 @@ async def create_menu_item(
         label_en=label_en,
         label_km=label_km,
         station_id=st_id,
-        active=bool(payload.get("active", True)),
+        active=active,
         category_sort=int(payload.get("category_sort", 1)),
         availability=payload.get("availability") or {"channels": ["dine_in", "takeaway", "delivery"]},
     )
@@ -200,7 +269,12 @@ async def update_menu_item(
         if f in payload and payload[f] is not None:
             setattr(itm, f, payload[f])
     if payload.get("station_id"):
-        itm.station_id = uuid.UUID(str(payload["station_id"]))
+        station = (await db.execute(select(Station).where(Station.id == uuid.UUID(str(payload["station_id"]))))).scalar_one_or_none()
+        if not station:
+            raise AppError(422, "INVALID_STATION", "Assigned preparation station does not exist (FR-009).")
+        itm.station_id = station.id
+    if itm.active and not (itm.label_en.strip() and itm.label_km.strip()):
+        raise AppError(422, "BILINGUAL_LABELS_REQUIRED", "Both English and Khmer menu names are required (FR-009).")
     itm.row_version += 1
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "MENU_ITEM_UPDATED", str(itm.id), serialize_model(itm))
     await db.commit()
@@ -276,7 +350,11 @@ async def list_variants(
         stmt = stmt.where(Variant.barcode == barcode)
     if q:
         stmt = stmt.where((Variant.size_code.ilike(f"%{q}%")) | (Variant.barcode.ilike(f"%{q}%")) | (Variant.label_en.ilike(f"%{q}%")))
-    return await paginate_query(db, stmt, page, page_size)
+    result = await paginate_query(db, stmt, page, page_size)
+    names = {str(i): label for i, label in (await db.execute(select(MenuItem.id, MenuItem.label_en).where(MenuItem.tenant_id == ctx.tenant_id))).all()}
+    for row in result["items"]:
+        row["item_label"] = names.get(str(row["item_id"]))
+    return result
 
 
 @router.post("/variants", status_code=201)
@@ -287,6 +365,9 @@ async def create_variant(
 ):
     iid = uuid.UUID(str(payload["item_id"]))
     scode = str(payload.get("size_code") or "STD").strip().upper()
+    if not (await db.execute(select(MenuItem.id).where(MenuItem.id == iid))).first():
+        raise AppError(422, "INVALID_ITEM", "Menu item does not exist.")
+    _require_not_negative(payload.get("price", "0"), "price")
     dup = (await db.execute(select(Variant).where(Variant.item_id == iid, Variant.size_code == scode))).scalar_one_or_none()
     if dup:
         raise AppError(409, "DUPLICATE_VARIANT", f"Variant size '{scode}' already exists for this item.")
@@ -340,7 +421,7 @@ async def update_variant(
         if f in payload and payload[f] is not None:
             setattr(v, f, payload[f])
     if "price" in payload and payload["price"] is not None:
-        v.price = Decimal(str(payload["price"]))
+        v.price = _require_not_negative(payload["price"], "price")
     v.row_version += 1
     await record_audit_event(
         db,
@@ -453,6 +534,8 @@ async def update_modifier_group(
     for f in ("group_name", "group_name_km", "min_choices", "max_choices", "sort_order", "published"):
         if f in payload and payload[f] is not None:
             setattr(mg, f, payload[f])
+    if mg.min_choices < 0 or mg.max_choices < mg.min_choices or mg.max_choices < 1:
+        raise AppError(422, "INVALID_CARDINALITY", "max_choices must be >= min_choices >= 0.")
     mg.row_version += 1
     await db.commit()
     return ok(serialize_model(mg))
@@ -467,6 +550,11 @@ async def publish_modifier_group(
     mg = (await db.execute(select(ModifierGroup).where(ModifierGroup.id == group_id, ModifierGroup.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not mg:
         raise AppError(404, "NOT_FOUND", "Modifier group not found.")
+    active_options = (
+        await db.execute(select(Option.id).where(Option.group_id == mg.id, Option.active.is_(True)))
+    ).scalars().all()
+    if len(active_options) < max(1, mg.min_choices):
+        raise AppError(409, "NOT_ENOUGH_OPTIONS", "Add enough active options before publishing; guests could not complete this choice (FR-013).")
     mg.published = True
     mg.row_version += 1
     await db.commit()
@@ -589,9 +677,7 @@ async def list_price_books(
     ctx: CurrentUserContext = Depends(require_permission("prc.price_books:V")),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(PriceBook).where(PriceBook.tenant_id == ctx.tenant_id).order_by(PriceBook.priority.desc())
-    if outlet_id:
-        stmt = stmt.where(PriceBook.outlet_id == outlet_id)
+    stmt = apply_outlet_scope(select(PriceBook), PriceBook, ctx, str(outlet_id) if outlet_id else None).order_by(PriceBook.priority.desc())
     if channel:
         stmt = stmt.where(PriceBook.channel == channel)
     return await paginate_query(db, stmt, page, page_size)
@@ -603,7 +689,8 @@ async def create_price_book(
     ctx: CurrentUserContext = Depends(require_permission("prc.price_books:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    oid = target_outlet_id(ctx, payload)
+    _check_prices(payload.get("prices") or {})
     pb = PriceBook(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -617,6 +704,7 @@ async def create_price_book(
         prices=payload.get("prices") or {},
         published=bool(payload.get("published", False)),
     )
+    _check_period(pb.valid_from, pb.valid_until)
     db.add(pb)
     await db.flush()
     if pb.published:
@@ -649,6 +737,8 @@ async def update_price_book(
     if not pb:
         raise AppError(404, "NOT_FOUND", "Price book not found.")
     check_row_version(pb, payload)
+    if payload.get("prices") is not None:
+        _check_prices(payload["prices"])
     for f in ("name", "channel", "currency", "priority", "prices"):
         if f in payload and payload[f] is not None:
             setattr(pb, f, payload[f])
@@ -656,6 +746,7 @@ async def update_price_book(
         pb.valid_from = _parse_dt(payload["valid_from"])
     if "valid_until" in payload:
         pb.valid_until = _parse_dt(payload["valid_until"])
+    _check_period(pb.valid_from, pb.valid_until)
     if pb.published:
         await validate_no_overlapping_price_book(db, pb)
     pb.row_version += 1
@@ -721,12 +812,13 @@ async def create_offer(
         name=str(payload.get("name") or code),
         name_km=str(payload.get("name_km") or payload.get("name") or code),
         starts_at=_parse_dt(payload.get("starts_at"), now),
-        ends_at=_parse_dt(payload.get("ends_at"), now.replace(year=now.year + 1)),
+        ends_at=_parse_dt(payload.get("ends_at"), now + timedelta(days=365)),
         eligibility=payload.get("eligibility") or {"min_qty": 2},
         amount=Decimal(str(payload.get("amount", "1.00"))),
-        stacking_code=str(payload.get("stacking_code") or "EXCLUSIVE"),
+        stacking_code=str(payload.get("stacking_code") or "EXCLUSIVE").upper(),
         active=bool(payload.get("active", True)),
     )
+    _check_offer(off)
     db.add(off)
     await db.commit()
     return ok(serialize_model(off))
@@ -764,6 +856,7 @@ async def update_offer(
         off.starts_at = _parse_dt(payload["starts_at"])
     if "ends_at" in payload and payload["ends_at"]:
         off.ends_at = _parse_dt(payload["ends_at"])
+    _check_offer(off)
     off.row_version += 1
     await db.commit()
     return ok(serialize_model(off))
@@ -818,9 +911,7 @@ async def list_charges(
     ctx: CurrentUserContext = Depends(require_permission("prc.charges:V")),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(Charge).where(Charge.tenant_id == ctx.tenant_id).order_by(Charge.created_at.asc())
-    if outlet_id:
-        stmt = stmt.where(Charge.outlet_id == outlet_id)
+    stmt = apply_outlet_scope(select(Charge), Charge, ctx, str(outlet_id) if outlet_id else None).order_by(Charge.created_at.asc())
     return await paginate_query(db, stmt, page, page_size)
 
 
@@ -830,7 +921,7 @@ async def create_charge(
     ctx: CurrentUserContext = Depends(require_permission("prc.charges:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    oid = target_outlet_id(ctx, payload)
     ch = Charge(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -842,6 +933,7 @@ async def create_charge(
         tax_mode=str(payload.get("tax_mode") or "exclusive"),
         published=bool(payload.get("published", False)),
     )
+    _check_charge(ch)
     db.add(ch)
     await db.commit()
     return ok(serialize_model(ch))
@@ -875,6 +967,7 @@ async def update_charge(
             setattr(ch, f, payload[f])
     if "rate" in payload and payload["rate"] is not None:
         ch.rate = Decimal(str(payload["rate"]))
+    _check_charge(ch)
     ch.row_version += 1
     await db.commit()
     return ok(serialize_model(ch))
@@ -914,8 +1007,7 @@ async def list_overrides(
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if not (ctx.can("PRC", "view") or ctx.can("ORD", "view") or ctx.can("BIL", "view")):
-        raise AppError(403, "PERMISSION_DENIED", "Insufficient permission to inspect overrides.")
+    _require_override_view(ctx)
     stmt = select(Override).where(Override.tenant_id == ctx.tenant_id).order_by(Override.created_at.desc())
     if status:
         stmt = stmt.where(Override.status == status)
@@ -943,23 +1035,39 @@ async def create_override(
         raise AppError(404, "NOT_FOUND", "Order line not found.")
 
     chk = (await db.execute(select(Check).where(Check.order_id == ol.order_id, Check.parent_id.is_(None)))).scalars().first()
-    if chk and chk.status in {"settled", "closed"}:
-        raise AppError(409, "CLOSED_CHECK_IMMUTABLE", "Cannot alter price of a check with a final receipt (TS-086).")
+    if chk and chk.status not in {"open", "partially_paid"}:
+        raise AppError(409, "CLOSED_CHECK_IMMUTABLE", "Prices can change only while the bill is open and not split (TS-086).")
+    if ol.line_state == "voided":
+        raise AppError(409, "INVALID_STATE", "A voided line has no price to change.")
 
     reason = str(payload.get("reason") or "").strip()
     if not reason:
         raise AppError(422, "REASON_REQUIRED", "Override or comp reason is required.")
 
     ov_type = str(payload.get("override_type") or "discount")
-    line_gross = q_money(Decimal(str(ol.unit_price)) * Decimal(str(ol.billable_qty)))
+    live = (
+        await db.execute(select(Override).where(Override.line_id == ol.id, Override.status.in_(["approved", "pending"])))
+    ).scalars().all()
+    if ol.is_comp or any(o.override_type == "comp" for o in live):
+        raise AppError(409, "ALREADY_COMPED", "This item is already complimentary or waiting for that approval.")
+    already = sum((Decimal(str(o.amount)) for o in live), Decimal("0"))
+    line_gross = q_money(_line_gross(ol) - already)
     amt = line_gross if ov_type == "comp" else q_money(payload.get("amount", "0"))
     if amt <= Decimal("0") or amt > line_gross:
         raise AppError(422, "INVALID_OVERRIDE_AMOUNT", f"Override amount must be between 0.01 and {line_gross}.")
 
     before_amt = line_gross
     after_amt = q_money(line_gross - amt)
-    ceiling = Decimal(str(ctx.user.discount_ceiling or "1.00"))
-    auto_ok = (ov_type != "comp") and (amt <= ceiling) and not bool(payload.get("force_approval", False))
+    ceiling = Decimal(str(ctx.user.discount_ceiling if ctx.user.discount_ceiling is not None else "1.00"))
+    # The ceiling counts per bill: ten small discounts need the same approval as one large one (FR-025).
+    own_total = (
+        await db.execute(
+            select(func.coalesce(func.sum(Override.amount), 0))
+            .join(OrderLine, OrderLine.id == Override.line_id)
+            .where(OrderLine.order_id == ol.order_id, Override.approved_by == ctx.user.id, Override.requested_by == ctx.user.id, Override.status == "approved")
+        )
+    ).scalar_one()
+    auto_ok = (ov_type != "comp") and (Decimal(str(own_total)) + amt <= ceiling) and not bool(payload.get("force_approval", False))
 
     ov = Override(
         tenant_id=ctx.tenant_id,
@@ -1001,6 +1109,7 @@ async def get_override(
     ov = (await db.execute(select(Override).where(Override.id == override_id, Override.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not ov:
         raise AppError(404, "NOT_FOUND", "Override not found.")
+    _require_override_view(ctx)
     return ok(serialize_model(ov))
 
 
@@ -1020,6 +1129,8 @@ async def update_override(
     if "reason" in payload and payload["reason"]:
         ov.reason = str(payload["reason"])
     if "amount" in payload and payload["amount"] is not None:
+        if ov.override_type == "comp" or not Decimal("0") < q_money(payload["amount"]) <= Decimal(str(ov.before_amount)):
+            raise AppError(422, "INVALID_OVERRIDE_AMOUNT", f"Override amount must be between 0.01 and {q_money(ov.before_amount)}.")
         ov.amount = q_money(payload["amount"])
         ov.after_amount = q_money(Decimal(str(ov.before_amount)) - ov.amount)
     ov.row_version += 1
@@ -1032,7 +1143,7 @@ async def approve_override(
     override_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("prc.overrides:M")),
+    ctx: CurrentUserContext = Depends(require_permission("prc.overrides:A")),
     db: AsyncSession = Depends(get_db),
 ):
     """FR-025, FR-063, SEC-05: Independent supervisor approval for discount/comp."""
@@ -1048,16 +1159,19 @@ async def approve_override(
     if ov.requested_by == ctx.user.id:
         raise AppError(409, "SEPARATION_OF_DUTIES", "Requester cannot independently approve their own override above ceiling (FR-025 / SEC-05).")
 
+    ol = (await db.execute(select(OrderLine).where(OrderLine.id == ov.line_id))).scalar_one()
+    chk = (await db.execute(select(Check).where(Check.order_id == ol.order_id, Check.parent_id.is_(None)))).scalars().first()
+    if ol.line_state == "voided" or (chk and chk.status not in {"open", "partially_paid"}):
+        raise AppError(409, "CLOSED_CHECK_IMMUTABLE", "The bill was paid or split meanwhile; reject this request (TS-086).")
     ov.status = "approved"
     ov.approved_by = ctx.user.id
     ov.row_version += 1
-
-    ol = (await db.execute(select(OrderLine).where(OrderLine.id == ov.line_id))).scalar_one()
     if ov.override_type == "comp":
         ol.is_comp = True
-    chk = (await db.execute(select(Check).where(Check.order_id == ol.order_id, Check.parent_id.is_(None)))).scalars().first()
-    if chk and chk.status in {"open", "partially_paid"}:
+    if chk:
         await recalculate_check(db, chk)
+        if Decimal(str(chk.paid_total)) > Decimal(str(chk.total)):
+            raise AppError(409, "PAID_PORTION_PROTECTED", "The guest already paid more than the reduced total; refund first (FR-060).")
 
     await record_audit_event(
         db,
@@ -1086,7 +1200,7 @@ async def approve_override(
 async def reject_override(
     override_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
-    ctx: CurrentUserContext = Depends(require_permission("prc.overrides:M")),
+    ctx: CurrentUserContext = Depends(require_permission("prc.overrides:A")),
     db: AsyncSession = Depends(get_db),
 ):
     ov = (await db.execute(select(Override).where(Override.id == override_id, Override.tenant_id == ctx.tenant_id))).scalar_one_or_none()
@@ -1108,4 +1222,5 @@ async def override_history(
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    _require_override_view(ctx)
     return await entity_history_response(db, ctx.tenant_id, override_id)

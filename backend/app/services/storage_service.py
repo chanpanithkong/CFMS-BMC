@@ -1,6 +1,8 @@
 import hashlib
 import os
 from pathlib import Path
+import re
+from urllib.parse import quote
 import uuid
 import boto3
 from botocore.config import Config as BotoConfig
@@ -15,6 +17,16 @@ ALLOWED_MIME_BY_EXT: dict[str, str] = {
     ".webp": "image/webp",
     ".pdf": "application/pdf",
 }
+
+
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+
+def content_disposition(filename: str) -> str:
+    """Header value that a file name cannot break out of; the full name goes in the encoded part."""
+    name = os.path.basename(filename.replace("\\", "/"))
+    plain = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    return f"inline; filename=\"{plain}\"; filename*=UTF-8''{quote(name)}"
 
 
 def _matches_magic_bytes(ext: str, data: bytes) -> bool:
@@ -47,7 +59,7 @@ def validate_upload_bytes(filename: str, data: bytes) -> tuple[str, str, str]:
             "ERR_INVALID_FILE_SIGNATURE",
             f"Uploaded binary header does not match '{ext}' magic bytes.",
         )
-    if len(data) > 15 * 1024 * 1024:
+    if len(data) > MAX_UPLOAD_BYTES:
         raise AppError(413, "ERR_FILE_TOO_LARGE", "Attachment exceeds 15 MB limit.")
     sha256 = hashlib.sha256(data).hexdigest()
     return ext, ALLOWED_MIME_BY_EXT[ext], sha256
@@ -122,7 +134,7 @@ def generate_presigned_download_url(object_key: str, filename: str, expires_seco
         Params={
             "Bucket": settings.MINIO_BUCKET,
             "Key": object_key,
-            "ResponseContentDisposition": f'inline; filename="{os.path.basename(filename)}"',
+            "ResponseContentDisposition": content_disposition(filename),
         },
         ExpiresIn=expires_seconds,
     )

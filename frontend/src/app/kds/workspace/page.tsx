@@ -7,7 +7,7 @@ import { Badge, Button, FieldLabel, Input, Modal, PageHeader, Section, statusToT
 import { apiFetch } from "@/lib/api";
 
 export default function KdsExpediterWorkspacePage() {
-  const { user, activeOutlet, locale, tr, trStatus } = useAuth();
+  const { user, activeOutlet, locale, can, tr, trStatus } = useAuth();
   const [stations, setStations] = useState<any[]>([]);
   const [tickets, setTickets] = useState<any[]>([]);
   const [stationFilter, setStationFilter] = useState("ALL");
@@ -240,7 +240,7 @@ export default function KdsExpediterWorkspacePage() {
                             ) : null}
                             {disp.note ? (
                               <p className="khmer-safe mt-0.5 text-xs font-semibold text-warning">
-                                Note: {disp.note}
+                                {tr("Note")}: {disp.note}
                               </p>
                             ) : null}
                             {disp.amended ? <Badge tone="warning">AMENDED</Badge> : null}
@@ -286,7 +286,7 @@ export default function KdsExpediterWorkspacePage() {
                     {tr("Mark Ready")}
                   </Button>
                 ) : null}
-                {tkt.status === "ready" ? (
+                {tkt.status === "ready" && can("ORD", "create") ? (
                   <Button
                     size="lg"
                     variant="secondary"

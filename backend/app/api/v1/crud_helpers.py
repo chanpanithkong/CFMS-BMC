@@ -23,19 +23,30 @@ def check_row_version(obj: Any, payload: dict[str, Any]) -> None:
             )
 
 
+def target_outlet_id(ctx: CurrentUserContext, payload: dict[str, Any] | None = None) -> uuid.UUID:
+    """Outlet a new record is created for: the requested one if the caller works there, otherwise the active one."""
+    raw = (payload or {}).get("outlet_id") or ctx.active_outlet_id
+    if raw is None:
+        raise AppError(422, "OUTLET_REQUIRED", "Select an outlet first.")
+    oid = uuid.UUID(str(raw))
+    if oid not in ctx.scope_outlet_ids:
+        raise AppError(403, "OUTLET_FORBIDDEN", "Outlet outside active staff grants (SEC-02).")
+    return oid
+
+
 def apply_outlet_scope(stmt, model: Any, ctx: CurrentUserContext, outlet_id_param: str | None = None):
     if hasattr(model, "tenant_id"):
         stmt = stmt.where(model.tenant_id == ctx.tenant_id)
     if hasattr(model, "outlet_id"):
         if outlet_id_param:
             oid = uuid.UUID(str(outlet_id_param))
-            if oid not in ctx.authorized_outlet_ids:
+            if oid not in ctx.scope_outlet_ids:
                 raise AppError(403, "OUTLET_FORBIDDEN", "Outlet outside active staff grants (SEC-02).")
             stmt = stmt.where((model.outlet_id == oid) | (model.outlet_id.is_(None)))
         elif ctx.active_outlet_id is not None:
             stmt = stmt.where((model.outlet_id == ctx.active_outlet_id) | (model.outlet_id.is_(None)))
-        elif ctx.authorized_outlet_ids:
-            stmt = stmt.where((model.outlet_id.in_(ctx.authorized_outlet_ids)) | (model.outlet_id.is_(None)))
+        else:
+            stmt = stmt.where((model.outlet_id.in_(ctx.scope_outlet_ids)) | (model.outlet_id.is_(None)))
     return stmt
 
 

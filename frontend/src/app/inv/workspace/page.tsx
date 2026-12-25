@@ -20,7 +20,7 @@ import { apiFetch, formatUSD } from "@/lib/api";
 import { useBarcodeScanner } from "@/lib/use-barcode-scanner";
 
 export default function ReplenishmentWorkspacePage() {
-  const { user, activeOutlet, locale, canViewCost, tr, trStatus } = useAuth();
+  const { user, activeOutlet, locale, canViewCost, can, tr, trStatus } = useAuth();
 
   const [ingredients, setIngredients] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
@@ -42,8 +42,8 @@ export default function ReplenishmentWorkspacePage() {
   const loadData = useCallback(async () => {
     const [ingRes, supRes, poRes] = await Promise.all([
       apiFetch(`/ingredients?low_stock_only=${lowOnly}`),
-      apiFetch("/suppliers?approved=true").catch(() => ({ items: [] })),
-      apiFetch("/purchase-orders").catch(() => ({ items: [] })),
+      can("PUR") ? apiFetch("/suppliers?approved=true").catch(() => ({ items: [] })) : { items: [] },
+      can("PUR") ? apiFetch("/purchase-orders").catch(() => ({ items: [] })) : { items: [] },
     ]);
     setIngredients(ingRes?.items || []);
     setSuppliers(supRes?.items || []);
@@ -64,7 +64,7 @@ export default function ReplenishmentWorkspacePage() {
     }
   });
 
-  const handleCreateAndApprovePo = async (e: React.FormEvent) => {
+  const handleSubmitPo = async (e: React.FormEvent) => {
     e.preventDefault();
     setBanner(null);
     try {
@@ -81,12 +81,23 @@ export default function ReplenishmentWorkspacePage() {
           ],
         }),
       });
-      await apiFetch(`/purchase-orders/${poRes.data.id}/approve`, { method: "POST", body: JSON.stringify({}) });
+      await apiFetch(`/purchase-orders/${poRes.data.id}/submit`, { method: "POST", body: JSON.stringify({}) });
       setPoModal(false);
-      setBanner({ tone: "success", text: `Purchase Order ${poRes.data.doc_no} created and authorized.` });
+      setBanner({ tone: "success", text: `${poRes.data.doc_no}: ${tr("sent for approval. Another person has to approve it before stock can be received.")}` });
       await loadData();
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Could not create PO" });
+    }
+  };
+
+  const handleApprovePo = async (po: any) => {
+    setBanner(null);
+    try {
+      await apiFetch(`/purchase-orders/${po.id}/approve`, { method: "POST", body: JSON.stringify({}) });
+      setBanner({ tone: "success", text: `${po.doc_no}: ${tr("approved")}` });
+      await loadData();
+    } catch (err: any) {
+      setBanner({ tone: "danger", text: err?.message || tr("The action could not be completed.") });
     }
   };
 
@@ -240,6 +251,11 @@ export default function ReplenishmentWorkspacePage() {
                         </Badge>
                       </td>
                       <td className="px-4 py-3">
+                        {po.status === "submitted" && can("PUR", "approve") ? (
+                          <Button size="xs" variant="success" onClick={() => handleApprovePo(po)}>
+                            {tr("Approve")}
+                          </Button>
+                        ) : null}
                         {po.status === "approved" ? (
                           <Button
                             size="xs"
@@ -263,8 +279,8 @@ export default function ReplenishmentWorkspacePage() {
         </Section>
       </div>
 
-      <Modal open={poModal} onClose={() => setPoModal(false)} title="Create & Authorize Purchase Order">
-        <form onSubmit={handleCreateAndApprovePo} className="space-y-4">
+      <Modal open={poModal} onClose={() => setPoModal(false)} title="New Purchase Order">
+        <form onSubmit={handleSubmitPo} className="space-y-4">
           <div>
             <FieldLabel required>Supplier</FieldLabel>
             <Select
@@ -298,7 +314,7 @@ export default function ReplenishmentWorkspacePage() {
             <Button variant="outline" onClick={() => setPoModal(false)}>
               {tr("Cancel")}
             </Button>
-            <Button type="submit">{tr("Authorize PO")}</Button>
+            <Button type="submit">{tr("Submit for Approval")}</Button>
           </div>
         </form>
       </Modal>

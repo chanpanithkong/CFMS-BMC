@@ -1,8 +1,17 @@
+"""
+M16 reports RPT-01..RPT-18, computed as defined in the SRS report catalogue.
+
+Every report works on the outlets the viewer is assigned to, honours the trading-date filter, keeps currencies apart and
+leaves out cost columns for roles without cost visibility (FR-129, SEC-06).
+"""
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import io
 from typing import Any
 import uuid
+
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
 from sqlalchemy import select
@@ -10,9 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.deps import CurrentUserContext
 from app.core.exceptions import AppError
-from app.models.bil_pay_fin import CashEntry, Check, CheckLine, Closing, Journal, PaymentEvent, Refund, Shift, Tender
+from app.models.bil_pay_fin import CashEntry, Check, CheckLine, Closing, PaymentEvent, Refund, Shift, Tender
 from app.models.flr_ord_kds import Area, DiningTable, LineOption, Order, OrderLine, Remake, Station, TableSession, Ticket, TicketItem
-from app.models.iam_mnu_prc import MenuItem, Option, Outlet, Override, Variant
+from app.models.iam_mnu_prc import MenuItem, ModifierGroup, Option, Outlet, Variant
 from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     Adjustment,
     AuditEvent,
@@ -32,7 +41,9 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     UsageEvent,
     Waste,
 )
-from app.services.common import q_money
+from app.services.common import compute_trading_date, q_money
+
+ZERO = Decimal("0")
 
 REPORT_CATALOGUE: list[dict[str, str]] = [
     {"code": "RPT-01", "title": "Daily outlet sales", "domain": "Checks & Billing", "permission": "bil.checks:V"},
@@ -56,6 +67,608 @@ REPORT_CATALOGUE: list[dict[str, str]] = [
 ]
 
 
+@dataclass
+class Scope:
+    """What one report run may look at."""
+
+    db: AsyncSession
+    ctx: CurrentUserContext
+    outlets: dict[uuid.UUID, Outlet]
+    date_from: date | None
+    date_to: date | None
+    show_cost: bool
+    columns: list[str] = field(default_factory=list)
+
+    def code(self, outlet_id: uuid.UUID | None) -> str:
+        return self.outlets[outlet_id].code if outlet_id in self.outlets else "—"
+
+    def covers(self, day: date) -> bool:
+        return (self.date_from is None or day >= self.date_from) and (self.date_to is None or day <= self.date_to)
+
+    def trading_day(self, instant: datetime, outlet_id: uuid.UUID | None) -> date:
+        outlet = self.outlets.get(outlet_id)
+        return compute_trading_date(instant, outlet.zone, outlet.trading_cutoff) if outlet else compute_trading_date(instant)
+
+    def covers_time(self, instant: datetime | None, outlet_id: uuid.UUID | None) -> bool:
+        return instant is not None and self.covers(self.trading_day(instant, outlet_id))
+
+    async def rows(self, model: Any, *criteria: Any) -> list[Any]:
+        """All rows of the report's outlets; models without an outlet are limited by the criteria given."""
+        stmt = select(model).where(model.tenant_id == self.ctx.tenant_id, *criteria)
+        if hasattr(model, "outlet_id"):
+            stmt = stmt.where(model.outlet_id.in_(list(self.outlets)))
+        return list((await self.db.execute(stmt)).scalars().all())
+
+    async def by_id(self, model: Any, ids: set[uuid.UUID] | None = None) -> dict[uuid.UUID, Any]:
+        stmt = select(model).where(model.tenant_id == self.ctx.tenant_id)
+        if ids is not None:
+            stmt = stmt.where(model.id.in_(list(ids)))
+        return {x.id: x for x in (await self.db.execute(stmt)).scalars().all()}
+
+    async def orders(self) -> dict[uuid.UUID, Order]:
+        return {o.id: o for o in await self.rows(Order) if self.covers(o.business_date)}
+
+
+def _dec(value: Any) -> Decimal:
+    return Decimal(str(value or 0))
+
+
+def _money(value: Decimal) -> float:
+    return float(q_money(value))
+
+
+def _share(part: Decimal, whole: Decimal) -> float:
+    return _money(part * 100 / whole) if whole > ZERO else 0.0
+
+
+def _food_net(check: Check) -> Decimal:
+    """Food and drink value without service and without tax, also when the tax is inside the prices."""
+    inclusive = _dec((check.pricing_snapshot or {}).get("inclusive_tax"))
+    return _dec(check.subtotal) - _dec(check.discount) - inclusive
+
+
+async def _paid_lines(s: Scope) -> list[tuple[Order, OrderLine, Decimal]]:
+    """Paid order lines with their net proceeds, taken from the original bill so that splits are not counted twice."""
+    orders = await s.orders()
+    checks = [c for c in await s.rows(Check) if c.order_id in orders]
+    children: dict[uuid.UUID, list[Check]] = {}
+    for c in checks:
+        if c.parent_id:
+            children.setdefault(c.parent_id, []).append(c)
+    paid = {
+        c.id: c
+        for c in checks
+        if c.parent_id is None and (c.status == "settled" or (c.status == "closed" and any(k.status == "settled" for k in children.get(c.id, []))))
+    }
+    if not paid:
+        return []
+    check_lines = (await s.db.execute(select(CheckLine).where(CheckLine.check_id.in_(list(paid))))).scalars().all()
+    lines = await s.by_id(OrderLine, {cl.line_id for cl in check_lines})
+    return [(orders[paid[cl.check_id].order_id], lines[cl.line_id], _dec(cl.net)) for cl in check_lines if cl.line_id in lines]
+
+
+async def _menu_names(s: Scope) -> dict[uuid.UUID, tuple[str, str]]:
+    items = await s.by_id(MenuItem)
+    return {v.id: (items[v.item_id].label_en if v.item_id in items else "—", v.size_code) for v in (await s.by_id(Variant)).values()}
+
+
+# ─── Sales and menu ────────────────────────────────────────────────────────
+
+async def _daily_sales(s: Scope) -> list[dict[str, Any]]:
+    """RPT-01: settled leaf checks less confirmed refunds; split parents are closed, never settled."""
+    s.columns = ["outlet", "trading_date", "channel", "currency", "checks", "net_sales", "service", "tax", "total", "refunds", "after_refunds"]
+    orders = await s.orders()
+    refunds: dict[uuid.UUID, Decimal] = {}
+    for r in await s.rows(Refund, Refund.status == "confirmed"):
+        refunds[r.check_id] = refunds.get(r.check_id, ZERO) + _dec(r.amount)
+    groups: dict[tuple, list[Decimal]] = {}
+    for c in await s.rows(Check, Check.status == "settled"):
+        order = orders.get(c.order_id)
+        if order is None:
+            continue
+        g = groups.setdefault((s.code(c.outlet_id), order.business_date.isoformat(), order.channel, c.currency), [ZERO] * 6)
+        for i, value in enumerate((Decimal(1), _food_net(c), _dec(c.service), _dec(c.tax), _dec(c.total), refunds.get(c.id, ZERO))):
+            g[i] += value
+    return [
+        {
+            "outlet": key[0], "trading_date": key[1], "channel": key[2], "currency": key[3], "checks": int(g[0]), "net_sales": _money(g[1]),
+            "service": _money(g[2]), "tax": _money(g[3]), "total": _money(g[4]), "refunds": _money(g[5]), "after_refunds": _money(g[4] - g[5]),
+        }
+        for key, g in sorted(groups.items())
+    ]
+
+
+async def _menu_mix(s: Scope) -> list[dict[str, Any]]:
+    """RPT-02: fulfilled, paid quantities by size and channel; free remakes are listed separately."""
+    s.columns = ["item", "size", "channel", "currency", "units", "net_proceeds", "share_pct", "free_remakes"]
+    names = await _menu_names(s)
+    groups: dict[tuple, list[Decimal]] = {}
+    for order, line, net in await _paid_lines(s):
+        if order.status not in {"fulfilled", "closed"}:
+            continue
+        currency = s.outlets[order.outlet_id].base_currency
+        g = groups.setdefault((*names[line.variant_id], order.channel, currency), [ZERO, ZERO, ZERO])
+        g[0] += _dec(line.billable_qty)
+        g[1] += net
+    orders = await s.orders()
+    remade = [r.replacement_id for r in (await s.by_id(Remake)).values() if r.replacement_id]
+    for item in (await s.by_id(TicketItem, set(remade))).values() if remade else []:
+        line = (await s.by_id(OrderLine, {item.line_id})).get(item.line_id)
+        if line is not None and line.order_id in orders:
+            order = orders[line.order_id]
+            g = groups.setdefault((*names[line.variant_id], order.channel, s.outlets[order.outlet_id].base_currency), [ZERO, ZERO, ZERO])
+            g[2] += _dec(item.quantity)
+    totals: dict[str, Decimal] = {}
+    for key, g in groups.items():
+        totals[key[3]] = totals.get(key[3], ZERO) + g[1]
+    return [
+        {
+            "item": key[0], "size": key[1], "channel": key[2], "currency": key[3], "units": float(g[0]),
+            "net_proceeds": _money(g[1]), "share_pct": _share(g[1], totals[key[3]]), "free_remakes": float(g[2]),
+        }
+        for key, g in sorted(groups.items(), key=lambda x: (-x[1][1], x[0]))
+    ]
+
+
+async def _modifier_uptake(s: Scope) -> list[dict[str, Any]]:
+    """RPT-03: units with the option divided by the units on which it could be chosen."""
+    s.columns = ["item", "option", "units_with_option", "eligible_units", "uptake_pct", "extra_revenue"]
+    orders = await s.orders()
+    lines = [x for x in (await s.by_id(OrderLine)).values() if x.order_id in orders and x.line_state != "voided" and orders[x.order_id].status != "cancelled"]
+    item_of = {v.id: v.item_id for v in (await s.by_id(Variant)).values()}
+    units: dict[uuid.UUID, Decimal] = {}
+    for x in lines:
+        units[item_of[x.variant_id]] = units.get(item_of[x.variant_id], ZERO) + _dec(x.quantity)
+    quantity = {x.id: _dec(x.quantity) for x in lines}
+    chosen: dict[uuid.UUID, dict[uuid.UUID, Decimal]] = {}
+    revenue: dict[uuid.UUID, Decimal] = {}
+    for lo in (await s.by_id(LineOption)).values():
+        if lo.line_id in quantity:
+            chosen.setdefault(lo.option_id, {})[lo.line_id] = quantity[lo.line_id]
+            revenue[lo.option_id] = revenue.get(lo.option_id, ZERO) + _dec(lo.price_delta) * _dec(lo.quantity) * quantity[lo.line_id]
+    groups, items = await s.by_id(ModifierGroup), await s.by_id(MenuItem)
+    rows = []
+    for option in (await s.by_id(Option)).values():
+        item_id = groups[option.group_id].item_id
+        eligible, selected = units.get(item_id, ZERO), sum(chosen.get(option.id, {}).values(), ZERO)
+        rows.append(
+            {
+                "item": items[item_id].label_en, "option": option.option_code, "units_with_option": float(selected), "eligible_units": float(eligible),
+                "uptake_pct": _share(selected, eligible) if eligible > ZERO else "unavailable", "extra_revenue": _money(revenue.get(option.id, ZERO)),
+            }
+        )
+    return sorted(rows, key=lambda r: (r["item"], r["option"]))
+
+
+async def _table_turnover(s: Scope) -> list[dict[str, Any]]:
+    """RPT-04: completed parties, counted in the area where the party was first seated."""
+    s.columns = ["outlet", "area", "completed_parties", "covers", "avg_occupied_minutes"]
+    areas = {a.id: a for a in await s.rows(Area)}
+    table_area = {t.id: t.area_id for t in (await s.by_id(DiningTable)).values()}
+    groups: dict[uuid.UUID, list[int]] = {}
+    for session in await s.rows(TableSession, TableSession.status == "closed"):
+        area_id = session.origin_area_id or table_area.get(session.table_id)
+        if area_id not in areas or not s.covers_time(session.opened_at, session.outlet_id):
+            continue
+        g = groups.setdefault(area_id, [0, 0, 0])
+        g[0] += 1
+        g[1] += int(session.guests)
+        g[2] += int((session.closed_at - session.opened_at).total_seconds() // 60) if session.closed_at else 0
+    return [
+        {"outlet": s.code(areas[a].outlet_id), "area": areas[a].name, "completed_parties": g[0], "covers": g[1], "avg_occupied_minutes": round(g[2] / g[0])}
+        for a, g in groups.items()
+    ]
+
+
+# ─── Kitchen ───────────────────────────────────────────────────────────────
+
+def _percentile(sorted_values: list[int], share: float) -> int:
+    return sorted_values[max(0, -(-len(sorted_values) * int(share * 100) // 100) - 1)]
+
+
+async def _preparation_time(s: Scope) -> list[dict[str, Any]]:
+    """RPT-05: seconds from start to ready of completed items."""
+    s.columns = ["outlet", "station", "completed_items", "p50_seconds", "p95_seconds"]
+    stations = {x.id: x for x in await s.rows(Station)}
+    tickets = {t.id: t for t in await s.rows(Ticket) if s.covers_time(t.sent_at, t.outlet_id)}
+    seconds: dict[uuid.UUID, list[int]] = {}
+    for item in (await s.by_id(TicketItem)).values():
+        if item.ticket_id in tickets and item.started_at and item.ready_at and item.state_code == "ready":
+            seconds.setdefault(tickets[item.ticket_id].station_id, []).append(max(0, int((item.ready_at - item.started_at).total_seconds())))
+    rows = []
+    for station_id, values in seconds.items():
+        values.sort()
+        st = stations[station_id]
+        rows.append(
+            {
+                "outlet": s.code(st.outlet_id), "station": st.name, "completed_items": len(values),
+                "p50_seconds": _percentile(values, 0.5), "p95_seconds": _percentile(values, 0.95),
+            }
+        )
+    return rows
+
+
+async def _voids_and_remakes(s: Scope) -> list[dict[str, Any]]:
+    """RPT-06: each original item with its chain of replacements, and voided lines; starts and charges are separate."""
+    s.columns = ["kind", "item", "reason", "replacements", "preparation_starts", "charged_units"]
+    orders, names = await s.orders(), await _menu_names(s)
+    lines = {x.id: x for x in (await s.by_id(OrderLine)).values() if x.order_id in orders}
+    items = {i.id: i for i in (await s.by_id(TicketItem)).values() if i.line_id in lines}
+    remakes = [r for r in (await s.by_id(Remake)).values() if r.replacement_id and r.ticket_item_id in items]
+    next_item = {r.ticket_item_id: r for r in remakes}
+    replacements = {r.replacement_id for r in remakes}
+    rows = []
+    for first in (r for r in remakes if r.ticket_item_id not in replacements):
+        chain, reasons, current = [items[first.ticket_item_id]], [], first
+        while current is not None:
+            reasons.append(current.reason)
+            replacement = items.get(current.replacement_id)
+            if replacement is None:
+                break
+            chain.append(replacement)
+            current = next_item.get(replacement.id)
+        line = lines[chain[0].line_id]
+        rows.append(
+            {
+                "kind": "remake", "item": " ".join(names[line.variant_id]), "reason": "; ".join(reasons), "replacements": len(chain) - 1,
+                "preparation_starts": sum(1 for i in chain if i.started_at), "charged_units": float(line.billable_qty),
+            }
+        )
+    voids = {str(x.id): x for x in lines.values() if x.line_state == "voided"}
+    reasons_by_line = {
+        e.source_ref: (e.before_after or {}).get("reason", "—") for e in await s.rows(AuditEvent, AuditEvent.action_code == "ORDER_LINE_VOIDED")
+    }
+    for key, line in voids.items():
+        rows.append(
+            {
+                "kind": "void", "item": " ".join(names[line.variant_id]), "reason": reasons_by_line.get(key, "—"), "replacements": 0,
+                "preparation_starts": sum(1 for i in items.values() if i.line_id == line.id and i.started_at), "charged_units": 0.0,
+            }
+        )
+    return rows
+
+
+# ─── Money ─────────────────────────────────────────────────────────────────
+
+async def _tender_reconciliation(s: Scope) -> list[dict[str, Any]]:
+    """RPT-07: captures and refunds are added up on their own per tender before they are put side by side."""
+    s.columns = ["outlet", "method", "currency", "captured", "refunded", "net", "open_exceptions"]
+    tenders = {t.id: t for t in await s.rows(Tender, Tender.status == "applied")}
+    groups: dict[tuple, list[Decimal]] = {}
+    for t in tenders.values():
+        if s.covers_time(t.created_at, t.outlet_id):
+            groups.setdefault((s.code(t.outlet_id), t.method, t.currency), [ZERO, ZERO])[0] += _dec(t.tender_currency_applied)
+    for r in await s.rows(Refund, Refund.status == "confirmed"):
+        t = tenders.get(r.tender_id)
+        if t is not None and s.covers_time(r.created_at, r.outlet_id):
+            groups.setdefault((s.code(t.outlet_id), t.method, t.currency), [ZERO, ZERO])[1] += _dec(r.amount) * _dec(t.fx_rate_snapshot)
+    open_events: dict[tuple, int] = {}
+    for e in await s.rows(PaymentEvent, PaymentEvent.outcome.in_(["unmatched", "mismatch", "unapplied_funds"])):
+        if s.covers_time(e.received_at, e.outlet_id):
+            open_events[(s.code(e.outlet_id), e.currency)] = open_events.get((s.code(e.outlet_id), e.currency), 0) + 1
+    for outlet, currency in open_events:
+        groups.setdefault((outlet, "qr", currency), [ZERO, ZERO])
+    return [
+        {
+            "outlet": key[0], "method": key[1], "currency": key[2], "captured": _money(g[0]), "refunded": _money(g[1]), "net": _money(g[0] - g[1]),
+            "open_exceptions": open_events.get((key[0], key[2]), 0) if key[1] == "qr" else 0,
+        }
+        for key, g in sorted(groups.items())
+    ]
+
+
+async def _drawer_variance(s: Scope) -> list[dict[str, Any]]:
+    """RPT-08: opening float plus signed cash entries, compared with the counted cash once there is a count."""
+    s.columns = ["outlet", "shift_no", "trading_date", "currency", "opening_float", "movements", "expected", "counted", "variance", "status"]
+    entries: dict[uuid.UUID, Decimal] = {}
+    for e in await s.rows(CashEntry):
+        entries[e.shift_id] = entries.get(e.shift_id, ZERO) + _dec(e.signed_amount)
+    closings = {c.shift_id: c for c in (await s.by_id(Closing)).values()}
+    rows = []
+    for sh in sorted(await s.rows(Shift), key=lambda x: x.doc_no):
+        if not s.covers(sh.business_date):
+            continue
+        moved = entries.get(sh.id, ZERO)
+        expected = _dec(sh.float_amount) + moved
+        closing = closings.get(sh.id)
+        rows.append(
+            {
+                "outlet": s.code(sh.outlet_id), "shift_no": sh.doc_no, "trading_date": sh.business_date.isoformat(), "currency": sh.currency,
+                "opening_float": _money(_dec(sh.float_amount)), "movements": _money(moved), "expected": _money(expected),
+                "counted": _money(_dec(closing.counted)) if closing else None, "variance": _money(_dec(closing.counted) - expected) if closing else None,
+                "status": sh.status,
+            }
+        )
+    return rows
+
+
+async def _recipe_margin(s: Scope) -> list[dict[str, Any]]:
+    """RPT-11: the lots actually issued per sold item, against the net proceeds of that item."""
+    s.columns = ["item", "size", "currency", "net_proceeds"] + (["actual_input_cost", "contribution", "margin_pct"] if s.show_cost else [])
+    line_of_item = {i.id: i.line_id for i in (await s.by_id(TicketItem)).values()}
+    cost: dict[uuid.UUID, Decimal] = {}
+    for u in await s.rows(UsageEvent, UsageEvent.ticket_item_id.is_not(None)):
+        line_id = line_of_item.get(u.ticket_item_id)
+        if line_id:
+            cost[line_id] = cost.get(line_id, ZERO) + _dec(u.quantity) * _dec(u.unit_cost)
+    names = await _menu_names(s)
+    groups: dict[tuple, list[Decimal]] = {}
+    for order, line, net in await _paid_lines(s):
+        g = groups.setdefault((*names[line.variant_id], s.outlets[order.outlet_id].base_currency), [ZERO, ZERO])
+        g[0] += net
+        g[1] += cost.get(line.id, ZERO)
+    rows = []
+    for key, (net, spent) in sorted(groups.items()):
+        row: dict[str, Any] = {"item": key[0], "size": key[1], "currency": key[2], "net_proceeds": _money(net)}
+        if s.show_cost:
+            row |= {"actual_input_cost": _money(spent), "contribution": _money(net - spent), "margin_pct": _share(net - spent, net) if net > ZERO else None}
+        rows.append(row)
+    return rows
+
+
+# ─── Stock ─────────────────────────────────────────────────────────────────
+
+async def _balances(s: Scope) -> list[tuple[Location, Lot, Decimal, bool]]:
+    """Balance of every lot from its signed movements up to the end date, and whether it may be used."""
+    locations = {loc.id: loc for loc in await s.rows(Location)}
+    lots = [x for x in (await s.by_id(Lot)).values() if x.location_id in locations]
+    totals: dict[uuid.UUID, Decimal] = {}
+    for m in await s.rows(Movement):
+        if s.date_to is None or s.trading_day(m.occurred_at, m.outlet_id) <= s.date_to:
+            totals[m.lot_id] = totals.get(m.lot_id, ZERO) + _dec(m.signed_qty)
+    result = []
+    for lot in lots:
+        loc = locations[lot.location_id]
+        day = s.date_to or s.trading_day(datetime.now(timezone.utc), loc.outlet_id)
+        usable = lot.state_code == "eligible" and (lot.expiry is None or lot.expiry >= day) and loc.location_type in {"store", "prep"}
+        result.append((loc, lot, totals.get(lot.id, ZERO), usable))
+    return result
+
+
+async def _inventory(s: Scope) -> list[dict[str, Any]]:
+    """RPT-09"""
+    s.columns = ["outlet", "location", "sku", "ingredient", "base_unit", "physical", "available"] + (["stock_value"] if s.show_cost else [])
+    ingredients = await s.by_id(Ingredient)
+    groups: dict[tuple, list[Decimal]] = {}
+    for loc, lot, balance, usable in await _balances(s):
+        g = groups.setdefault((s.code(loc.outlet_id), loc.location_code, lot.ingredient_id), [ZERO, ZERO, ZERO])
+        g[0] += balance
+        g[1] += balance if usable else ZERO
+        g[2] += balance * _dec(lot.unit_cost)
+    rows = []
+    for key, g in sorted(groups.items(), key=lambda x: (x[0][0], x[0][1], ingredients[x[0][2]].sku)):
+        ing = ingredients[key[2]]
+        row = {
+            "outlet": key[0], "location": key[1], "sku": ing.sku, "ingredient": ing.name, "base_unit": ing.base_unit,
+            "physical": float(g[0]), "available": float(g[1]),
+        }
+        if s.show_cost:
+            row["stock_value"] = _money(g[2])
+        rows.append(row)
+    return rows
+
+
+async def _reorder(s: Scope) -> list[dict[str, Any]]:
+    """RPT-10: available stock against the minimum; ordered but undelivered supply is shown, not added."""
+    s.columns = ["sku", "ingredient", "base_unit", "available", "reorder_level", "open_supply", "needs_reorder"]
+    available: dict[uuid.UUID, Decimal] = {}
+    for _, lot, balance, usable in await _balances(s):
+        if usable:
+            available[lot.ingredient_id] = available.get(lot.ingredient_id, ZERO) + balance
+    packs: dict[str, Decimal] = {}
+    for po in await s.rows(PurchaseOrder, PurchaseOrder.status == "approved"):
+        for line in po.ordered_lines or []:
+            packs[str(line["ingredient_id"])] = packs.get(str(line["ingredient_id"]), ZERO) + _dec(line.get("packs_outstanding"))
+    rows = []
+    for ing in sorted((await s.by_id(Ingredient)).values(), key=lambda x: x.sku):
+        if not ing.active:
+            continue
+        have = available.get(ing.id, ZERO)
+        rows.append(
+            {
+                "sku": ing.sku, "ingredient": ing.name, "base_unit": ing.base_unit, "available": float(have), "reorder_level": float(ing.reorder_level),
+                "open_supply": float(packs.get(str(ing.id), ZERO) * _dec(ing.purchase_pack)), "needs_reorder": have <= _dec(ing.reorder_level),
+            }
+        )
+    return rows
+
+
+async def _waste(s: Scope) -> list[dict[str, Any]]:
+    """RPT-12"""
+    s.columns = ["outlet", "reason", "ingredient", "base_unit", "stock_deducted", "already_issued"] + (["cost"] if s.show_cost else [])
+    lots, ingredients = await s.by_id(Lot), await s.by_id(Ingredient)
+    groups: dict[tuple, list[Decimal]] = {}
+    for w in await s.rows(Waste):
+        if w.lot_id not in lots or not s.covers_time(w.created_at, w.outlet_id):
+            continue
+        g = groups.setdefault((s.code(w.outlet_id), w.reason_code, lots[w.lot_id].ingredient_id), [ZERO, ZERO, ZERO])
+        g[1 if w.already_issued else 0] += _dec(w.quantity)
+        g[2] += _dec(w.cost_amount)
+    rows = []
+    for key, g in groups.items():
+        ing = ingredients[key[2]]
+        row = {
+            "outlet": key[0], "reason": key[1], "ingredient": ing.name, "base_unit": ing.base_unit,
+            "stock_deducted": float(g[0]), "already_issued": float(g[1]),
+        }
+        if s.show_cost:
+            row["cost"] = float(q_money(g[2], "0.0001"))
+        rows.append(row)
+    return sorted(rows, key=lambda r: (r["outlet"], r["reason"], r["ingredient"]))
+
+
+async def _count_variance(s: Scope) -> list[dict[str, Any]]:
+    """RPT-13: the last pass per ingredient against the book balance at the cutoff."""
+    s.columns = ["count_no", "sku", "ingredient", "base_unit", "expected", "counted", "variance", "final_pass", "corrected", "pending_correction"]
+    counts = {c.id: c for c in await s.rows(Count) if s.covers_time(c.cutoff_at, c.outlet_id)}
+    # Expected quantities stay hidden while a blind count is still running (FR-100).
+    counts = {k: c for k, c in counts.items() if not c.blind_mode or c.status not in {"planned", "frozen"}}
+    ingredients = await s.by_id(Ingredient)
+    final: dict[tuple, CountLine] = {}
+    for line in sorted((await s.by_id(CountLine)).values(), key=lambda x: x.pass_no):
+        if line.count_id in counts:
+            final[(line.count_id, line.ingredient_id)] = line
+    corrections: dict[uuid.UUID, list[Decimal]] = {}
+    for a in await s.rows(Adjustment):
+        corrections.setdefault(a.line_id, [ZERO, ZERO])[0 if a.status == "posted" else 1] += _dec(a.delta)
+    rows = []
+    for (count_id, ingredient_id), line in final.items():
+        ing, (applied, pending) = ingredients[ingredient_id], corrections.get(line.id, [ZERO, ZERO])
+        rows.append(
+            {
+                "count_no": counts[count_id].doc_no, "sku": ing.sku, "ingredient": ing.name, "base_unit": ing.base_unit, "expected": float(line.expected_qty),
+                "counted": float(line.counted_qty), "variance": float(line.variance_qty), "final_pass": line.pass_no,
+                "corrected": float(applied), "pending_correction": float(pending),
+            }
+        )
+    return rows
+
+
+async def _purchase_fulfilment(s: Scope) -> list[dict[str, Any]]:
+    """RPT-14: ordered, accepted and reversed quantities, all in the ingredient's base unit."""
+    s.columns = ["po_no", "status", "ingredient", "base_unit", "ordered", "accepted", "reversed", "outstanding"]
+    ingredients = await s.by_id(Ingredient)
+    received: dict[tuple, list[Decimal]] = {}
+    for grn in await s.rows(GoodsReceipt, GoodsReceipt.status.in_(["posted", "reversed"])):
+        for line in grn.accepted_lines or []:
+            g = received.setdefault((grn.purchase_id, str(line["ingredient_id"])), [ZERO, ZERO])
+            packs = _dec(line.get("packs_accepted", line.get("quantity")))
+            g[0] += packs
+            g[1] += packs if grn.status == "reversed" else ZERO
+    rows = []
+    for po in await s.rows(PurchaseOrder, PurchaseOrder.status.in_(["approved", "received", "closed"])):
+        if not s.covers_time(po.created_at, po.outlet_id):
+            continue
+        for line in po.ordered_lines or []:
+            ing = ingredients[uuid.UUID(str(line["ingredient_id"]))]
+            pack = _dec(ing.purchase_pack)
+            ordered = _dec(line.get("packs_ordered"))
+            accepted, reversed_packs = received.get((po.id, str(ing.id)), [ZERO, ZERO])
+            rows.append(
+                {
+                    "po_no": po.doc_no, "status": po.status, "ingredient": ing.name, "base_unit": ing.base_unit, "ordered": float(ordered * pack),
+                    "accepted": float(accepted * pack), "reversed": float(reversed_packs * pack),
+                    "outstanding": float(max(ZERO, ordered - accepted + reversed_packs) * pack),
+                }
+            )
+    return rows
+
+
+async def _transfer_differences(s: Scope) -> list[dict[str, Any]]:
+    """RPT-17: each line sent, what arrived and what is still unresolved."""
+    s.columns = ["transfer_no", "from", "to", "ingredient", "base_unit", "sent", "received", "unresolved", "status"]
+    locations, ingredients = await s.by_id(Location), await s.by_id(Ingredient)
+    rows = []
+    for tr in await s.rows(Transfer, Transfer.status != "draft"):
+        origin, target = locations[tr.from_id], locations[tr.to_id]
+        if not {origin.outlet_id, target.outlet_id} & set(s.outlets) or not s.covers_time(tr.created_at, origin.outlet_id):
+            continue
+        arrived = {str(x["ingredient_id"]): _dec(x["received_qty"]) for x in tr.received_lines or []}
+        for line in tr.lines or []:
+            ing = ingredients[uuid.UUID(str(line["ingredient_id"]))]
+            sent, got = _dec(line["quantity"]), arrived.get(str(line["ingredient_id"]), ZERO)
+            rows.append(
+                {
+                    "transfer_no": tr.doc_no, "from": origin.location_code, "to": target.location_code, "ingredient": ing.name, "base_unit": ing.base_unit,
+                    "sent": float(sent), "received": float(got), "unresolved": 0.0 if tr.status == "received" else float(sent - got), "status": tr.status,
+                }
+            )
+    return rows
+
+
+# ─── Delivery, loyalty, exceptions ─────────────────────────────────────────
+
+async def _delivery_remittance(s: Scope) -> list[dict[str, Any]]:
+    """RPT-15: expected remittance against money received; orders without a settlement are flagged."""
+    s.columns = ["partner", "external_ref", "currency", "gross", "fees", "expected", "received", "shortage", "status"]
+    settlements: dict[uuid.UUID, list[PartnerSettlement]] = {}
+    for ps in await s.rows(PartnerSettlement):
+        settlements.setdefault(ps.channel_order_id, []).append(ps)
+    rows = []
+    for co in await s.rows(ChannelOrder, ChannelOrder.status == "accepted"):
+        if not s.covers_time(co.created_at, co.outlet_id):
+            continue
+        head = {"partner": co.partner_code, "external_ref": co.external_ref}
+        if co.id not in settlements:
+            rows.append(head | {"currency": None, "gross": None, "fees": None, "expected": None, "received": None, "shortage": None, "status": "no settlement"})
+        for ps in settlements.get(co.id, []):
+            rows.append(
+                head
+                | {
+                    "currency": ps.currency, "gross": _money(_dec(ps.gross)), "fees": _money(_dec(ps.fee)), "expected": _money(_dec(ps.net)),
+                    "received": _money(_dec(ps.received)) if ps.received is not None else None,
+                    "shortage": _money(_dec(ps.net) - _dec(ps.received)), "status": ps.status,
+                }
+            )
+    return rows
+
+
+async def _loyalty(s: Scope) -> list[dict[str, Any]]:
+    """RPT-16"""
+    s.columns = ["customer_no", "member", "earned", "redeemed", "reversed", "net_points", "current_balance"]
+    totals: dict[uuid.UUID, dict[str, int]] = {}
+    for e in (await s.by_id(PointEvent)).values():
+        if s.covers(compute_trading_date(e.created_at)):
+            t = totals.setdefault(e.customer_id, {})
+            t[e.event_type] = t.get(e.event_type, 0) + e.points
+    customers = await s.by_id(Customer)
+    return [
+        {
+            "customer_no": customers[c].customer_no, "member": customers[c].name, "earned": t.get("award", 0), "redeemed": -t.get("redeem", 0),
+            "reversed": -t.get("reverse", 0), "net_points": sum(t.values()), "current_balance": customers[c].points_balance,
+        }
+        for c, t in totals.items()
+    ]
+
+
+DECISION_WORDS = ("APPROVED", "REJECTED", "VOIDED", "CANCELLED", "REVERSED", "REVIEWED", "VERIFIED_MANUALLY", "ACCEPTED", "REFUND_CONFIRMED", "SUSPENDED", "SETTLED")
+
+
+async def _manager_exceptions(s: Scope) -> list[dict[str, Any]]:
+    """RPT-18: decisions per source record and person, applied and rejected counted apart."""
+    s.columns = ["last_at", "decision", "source", "actor", "applied", "rejected", "reviewed_by"]
+    groups: dict[tuple, dict[str, Any]] = {}
+    for e in sorted(await s.rows(AuditEvent), key=lambda x: str(x.occurred_at)):
+        if not any(word in e.action_code for word in DECISION_WORDS) or not s.covers_time(e.occurred_at, e.outlet_id):
+            continue
+        g = groups.setdefault((e.action_code, e.source_ref, e.actor_ref), {"applied": 0, "rejected": 0})
+        g["rejected" if "REJECTED" in e.action_code else "applied"] += 1
+        g["last_at"], g["reviewed_by"] = e.occurred_at.isoformat(), e.reviewed_by
+    rows = [{"decision": k[0], "source": k[1], "actor": k[2], **g} for k, g in groups.items()]
+    return sorted(rows, key=lambda r: r["last_at"], reverse=True)
+
+
+BUILDERS: dict[str, Callable[[Scope], Awaitable[list[dict[str, Any]]]]] = {
+    "RPT-01": _daily_sales,
+    "RPT-02": _menu_mix,
+    "RPT-03": _modifier_uptake,
+    "RPT-04": _table_turnover,
+    "RPT-05": _preparation_time,
+    "RPT-06": _voids_and_remakes,
+    "RPT-07": _tender_reconciliation,
+    "RPT-08": _drawer_variance,
+    "RPT-09": _inventory,
+    "RPT-10": _reorder,
+    "RPT-11": _recipe_margin,
+    "RPT-12": _waste,
+    "RPT-13": _count_variance,
+    "RPT-14": _purchase_fulfilment,
+    "RPT-15": _delivery_remittance,
+    "RPT-16": _loyalty,
+    "RPT-17": _transfer_differences,
+    "RPT-18": _manager_exceptions,
+}
+
+
+def visible_reports(ctx: CurrentUserContext) -> list[dict[str, str]]:
+    """Reports whose source records the viewer may read."""
+    return [r for r in REPORT_CATALOGUE if _may_read(ctx, r)]
+
+
+def _may_read(ctx: CurrentUserContext, report: dict[str, str]) -> bool:
+    return ctx.can(report["permission"].split(".")[0], "view")
+
+
 async def execute_report(
     db: AsyncSession,
     ctx: CurrentUserContext,
@@ -64,485 +677,43 @@ async def execute_report(
     date_from: date | None = None,
     date_to: date | None = None,
 ) -> dict[str, Any]:
-    """
-    FR-129 / FR-130 / BR-RPT-01 / SEC-06:
-    Enforce assigned outlet boundary and mask cost/margin columns when ctx.can_view_cost is False.
-    """
+    """Run one report for the viewer's outlets (FR-129) and return its rows with the filters that produced them."""
     meta = next((r for r in REPORT_CATALOGUE if r["code"] == report_code), None)
     if not meta:
         raise AppError(404, "REPORT_NOT_FOUND", f"Unknown report code '{report_code}'.")
+    if not _may_read(ctx, meta):
+        raise AppError(403, "PERMISSION_DENIED", f"This report needs the permission {meta['permission']}.")
+    if date_from and date_to and date_from > date_to:
+        raise AppError(422, "INVALID_PERIOD", "The start date must not be after the end date.")
+    if outlet_id is not None and outlet_id not in ctx.scope_outlet_ids:
+        raise AppError(403, "REPORT_OUTLET_FORBIDDEN", "Viewer cannot run reports for an unassigned outlet (FR-129 / BR-RPT-01).")
+    ids = [outlet_id] if outlet_id is not None else list(ctx.scope_outlet_ids)
+    outlets = {o.id: o for o in (await db.execute(select(Outlet).where(Outlet.id.in_(ids)))).scalars().all()}
 
-    # Enforce outlet scope (FR-129 / TS-061)
-    if outlet_id is not None:
-        if outlet_id not in ctx.authorized_outlet_ids:
-            raise AppError(
-                403,
-                "REPORT_OUTLET_FORBIDDEN",
-                "Viewer cannot run reports for an unassigned outlet (FR-129 / BR-RPT-01).",
-            )
-        scoped_outlets = [outlet_id]
-    else:
-        scoped_outlets = list(ctx.authorized_outlet_ids)
-
-    outlets = (
-        (await db.execute(select(Outlet).where(Outlet.id.in_(scoped_outlets)))).scalars().all()
-        if scoped_outlets
-        else []
-    )
-    outlet_map = {o.id: o for o in outlets}
-    show_cost = ctx.can_view_cost
-    rows: list[dict[str, Any]] = []
-    columns: list[str] = []
-
-    if report_code == "RPT-01":
-        columns = ["outlet", "trading_date", "channel", "currency", "net_sales", "tax", "service", "refunds"]
-        checks = (
-            await db.execute(
-                select(Check).where(
-                    Check.tenant_id == ctx.tenant_id,
-                    Check.outlet_id.in_(scoped_outlets) if scoped_outlets else False,
-                    Check.status == "settled",
-                )
-            )
-        ).scalars().all() if scoped_outlets else []
-        order_ids = {c.order_id for c in checks}
-        orders = (
-            {o.id: o for o in (await db.execute(select(Order).where(Order.id.in_(order_ids)))).scalars().all()}
-            if order_ids
-            else {}
-        )
-        refunds = (
-            await db.execute(
-                select(Refund).where(
-                    Refund.tenant_id == ctx.tenant_id,
-                    Refund.status == "confirmed",
-                )
-            )
-        ).scalars().all()
-        ref_by_check: dict[uuid.UUID, Decimal] = {}
-        for rf in refunds:
-            ref_by_check[rf.check_id] = ref_by_check.get(rf.check_id, Decimal("0")) + Decimal(str(rf.amount))
-
-        buckets: dict[tuple[str, str, str, str], dict[str, Decimal]] = {}
-        for c in checks:
-            # Exclude split parents (FR-064 / RPT-01)
-            ord_obj = orders.get(c.order_id)
-            if not ord_obj:
-                continue
-            if date_from and ord_obj.business_date < date_from:
-                continue
-            if date_to and ord_obj.business_date > date_to:
-                continue
-            oc = outlet_map[c.outlet_id].code if c.outlet_id in outlet_map else "OUTLET"
-            key = (oc, ord_obj.business_date.isoformat(), ord_obj.channel, c.currency)
-            b = buckets.setdefault(key, {"net": Decimal("0"), "tax": Decimal("0"), "svc": Decimal("0"), "ref": Decimal("0")})
-            rf_amt = ref_by_check.get(c.id, Decimal("0"))
-            net_val = Decimal(str(c.subtotal)) - Decimal(str(c.discount)) - rf_amt
-            b["net"] += net_val
-            b["tax"] += Decimal(str(c.tax))
-            b["svc"] += Decimal(str(c.service))
-            b["ref"] += rf_amt
-        for (oc, bdate, ch, cur), vals in sorted(buckets.items()):
-            rows.append(
-                {
-                    "outlet": oc,
-                    "trading_date": bdate,
-                    "channel": ch,
-                    "currency": cur,
-                    "net_sales": float(q_money(vals["net"])),
-                    "tax": float(q_money(vals["tax"])),
-                    "service": float(q_money(vals["svc"])),
-                    "refunds": float(q_money(vals["ref"])),
-                }
-            )
-
-    elif report_code == "RPT-02":
-        columns = ["item", "size", "units", "net_proceeds", "share_pct"]
-        orders = (
-            await db.execute(
-                select(Order).where(
-                    Order.tenant_id == ctx.tenant_id,
-                    Order.outlet_id.in_(scoped_outlets) if scoped_outlets else False,
-                    Order.status != "cancelled",
-                )
-            )
-        ).scalars().all() if scoped_outlets else []
-        oids = [o.id for o in orders if (not date_from or o.business_date >= date_from) and (not date_to or o.business_date <= date_to)]
-        lines = (
-            (await db.execute(select(OrderLine).where(OrderLine.order_id.in_(oids), OrderLine.line_state != "voided"))).scalars().all()
-            if oids
-            else []
-        )
-        v_map = {v.id: v for v in (await db.execute(select(Variant).where(Variant.tenant_id == ctx.tenant_id))).scalars().all()}
-        i_map = {i.id: i for i in (await db.execute(select(MenuItem).where(MenuItem.tenant_id == ctx.tenant_id))).scalars().all()}
-        agg: dict[tuple[str, str], dict[str, Decimal]] = {}
-        grand = Decimal("0")
-        for ol in lines:
-            v = v_map.get(ol.variant_id)
-            itm = i_map.get(v.item_id) if v else None
-            key = (itm.label_en if itm else "Item", v.size_code if v else "STD")
-            a = agg.setdefault(key, {"units": Decimal("0"), "net": Decimal("0")})
-            qty = Decimal(str(ol.billable_qty))
-            proceeds = Decimal("0") if ol.is_comp else q_money(Decimal(str(ol.unit_price)) * qty)
-            a["units"] += qty
-            a["net"] += proceeds
-            grand += proceeds
-        for (iname, sz), vals in sorted(agg.items(), key=lambda x: x[1]["net"], reverse=True):
-            pct = float(q_money(vals["net"] * Decimal("100") / grand)) if grand > 0 else 0.0
-            rows.append({"item": iname, "size": sz, "units": float(vals["units"]), "net_proceeds": float(vals["net"]), "share_pct": pct})
-
-    elif report_code == "RPT-03":
-        columns = ["option", "selected_units", "revenue", "uptake_pct"]
-        lopts = (await db.execute(select(LineOption).where(LineOption.tenant_id == ctx.tenant_id))).scalars().all()
-        opts = {o.id: o for o in (await db.execute(select(Option).where(Option.tenant_id == ctx.tenant_id))).scalars().all()}
-        total_lines = max(1, len((await db.execute(select(OrderLine).where(OrderLine.tenant_id == ctx.tenant_id))).scalars().all()))
-        agg_opt: dict[str, dict[str, Decimal]] = {}
-        for lo in lopts:
-            o = opts.get(lo.option_id)
-            code = o.option_code if o else str(lo.option_id)[:8]
-            b = agg_opt.setdefault(code, {"qty": Decimal("0"), "rev": Decimal("0")})
-            b["qty"] += Decimal(str(lo.quantity))
-            b["rev"] += Decimal(str(lo.price_delta)) * Decimal(str(lo.quantity))
-        for code, b in sorted(agg_opt.items()):
-            rows.append(
-                {
-                    "option": code,
-                    "selected_units": float(b["qty"]),
-                    "revenue": float(q_money(b["rev"])),
-                    "uptake_pct": float(q_money(b["qty"] * Decimal("100") / Decimal(total_lines))),
-                }
-            )
-
-    elif report_code == "RPT-04":
-        columns = ["area", "completed_parties", "covers", "occupied_minutes"]
-        areas = (
-            await db.execute(select(Area).where(Area.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        tables = (await db.execute(select(DiningTable).where(DiningTable.tenant_id == ctx.tenant_id))).scalars().all()
-        t_area = {t.id: t.area_id for t in tables}
-        a_name = {a.id: a.name for a in areas}
-        sessions = (await db.execute(select(TableSession).where(TableSession.tenant_id == ctx.tenant_id))).scalars().all()
-        agg_a: dict[str, dict[str, int]] = {a.name: {"parties": 0, "covers": 0, "mins": 0} for a in areas}
-        for s in sessions:
-            aid = s.origin_area_id or t_area.get(s.table_id)
-            if aid not in a_name:
-                continue
-            b = agg_a[a_name[aid]]
-            b["parties"] += 1
-            b["covers"] += int(s.guests)
-            if s.closed_at and s.opened_at:
-                b["mins"] += max(1, int((s.closed_at - s.opened_at).total_seconds() // 60))
-            else:
-                b["mins"] += 35
-        for an, b in agg_a.items():
-            rows.append({"area": an, "completed_parties": b["parties"], "covers": b["covers"], "occupied_minutes": b["mins"]})
-
-    elif report_code == "RPT-05":
-        columns = ["station", "tickets", "avg_elapsed_seconds", "p95_elapsed_seconds"]
-        stations = (
-            await db.execute(select(Station).where(Station.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        for st in stations:
-            tkts = (await db.execute(select(Ticket).where(Ticket.station_id == st.id))).scalars().all()
-            durations: list[int] = []
-            for t in tkts:
-                if t.started_at and t.ready_at:
-                    durations.append(max(0, int((t.ready_at - t.started_at).total_seconds())))
-            durations.sort()
-            avg_s = int(sum(durations) / len(durations)) if durations else 0
-            p95_s = durations[min(len(durations) - 1, int(len(durations) * 0.95))] if durations else 0
-            rows.append({"station": st.name, "tickets": len(tkts), "avg_elapsed_seconds": avg_s, "p95_elapsed_seconds": p95_s})
-
-    elif report_code == "RPT-06":
-        columns = ["reason", "remake_id", "original_item", "replacement_item", "status"]
-        remakes = (await db.execute(select(Remake).where(Remake.tenant_id == ctx.tenant_id))).scalars().all()
-        for rm in remakes:
-            rows.append(
-                {
-                    "reason": rm.reason,
-                    "remake_id": str(rm.id)[:8],
-                    "original_item": str(rm.ticket_item_id)[:8],
-                    "replacement_item": str(rm.replacement_id)[:8] if rm.replacement_id else "—",
-                    "status": rm.status,
-                }
-            )
-
-    elif report_code == "RPT-07":
-        columns = ["method", "currency", "applied", "returned", "unmatched_events"]
-        tenders = (
-            await db.execute(
-                select(Tender).where(
-                    Tender.tenant_id == ctx.tenant_id,
-                    Tender.status.in_(["verified", "applied"]),
-                )
-            )
-        ).scalars().all()
-        refunds = (
-            await db.execute(select(Refund).where(Refund.tenant_id == ctx.tenant_id, Refund.status == "confirmed"))
-        ).scalars().all()
-        unmatched = (
-            await db.execute(select(PaymentEvent).where(PaymentEvent.tenant_id == ctx.tenant_id, PaymentEvent.tender_id.is_(None)))
-        ).scalars().all()
-        ref_by_t = {}
-        for rf in refunds:
-            ref_by_t[rf.tender_id] = ref_by_t.get(rf.tender_id, Decimal("0")) + Decimal(str(rf.amount))
-        agg_t: dict[tuple[str, str], dict[str, Decimal]] = {}
-        for t in tenders:
-            if t.outlet_id and t.outlet_id not in scoped_outlets:
-                continue
-            b = agg_t.setdefault((t.method, t.currency), {"app": Decimal("0"), "ret": Decimal("0")})
-            b["app"] += Decimal(str(t.applied))
-            b["ret"] += ref_by_t.get(t.id, Decimal("0"))
-        for (m, cur), b in sorted(agg_t.items()):
-            rows.append(
-                {
-                    "method": m,
-                    "currency": cur,
-                    "applied": float(q_money(b["app"])),
-                    "returned": float(q_money(b["ret"])),
-                    "unmatched_events": len([u for u in unmatched if u.currency == cur]),
-                }
-            )
-
-    elif report_code == "RPT-08":
-        columns = ["shift_no", "currency", "expected", "counted", "variance", "status"]
-        shifts = (
-            await db.execute(select(Shift).where(Shift.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        for sh in shifts:
-            cls = (await db.execute(select(Closing).where(Closing.shift_id == sh.id))).scalars().first()
-            entries = (await db.execute(select(CashEntry).where(CashEntry.shift_id == sh.id))).scalars().all()
-            exp = Decimal(str(sh.float_amount)) + sum((Decimal(str(e.signed_amount)) for e in entries), Decimal("0"))
-            cnt = Decimal(str(cls.counted)) if cls else exp
-            diff = cnt - exp
-            rows.append(
-                {
-                    "shift_no": sh.doc_no,
-                    "currency": sh.currency,
-                    "expected": float(q_money(exp)),
-                    "counted": float(q_money(cnt)),
-                    "variance": float(q_money(diff)),
-                    "status": sh.status,
-                }
-            )
-
-    elif report_code in {"RPT-09", "RPT-10"}:
-        ings = (await db.execute(select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id))).scalars().all()
-        locs = (
-            await db.execute(select(Location).where(Location.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        loc_map = {l.id: l for l in locs}
-        lots = (
-            await db.execute(select(Lot).where(Lot.location_id.in_(list(loc_map.keys())) if loc_map else False))
-        ).scalars().all() if loc_map else []
-
-        if report_code == "RPT-09":
-            columns = ["ingredient", "location", "base_unit", "physical", "available"] + (["unit_cost"] if show_cost else [])
-            for ing in ings:
-                for loc in locs:
-                    ll = [x for x in lots if x.ingredient_id == ing.id and x.location_id == loc.id]
-                    if not ll:
-                        continue
-                    phys = sum((Decimal(str(x.current_qty)) for x in ll), Decimal("0"))
-                    avail = sum((Decimal(str(x.current_qty)) for x in ll if x.state_code == "eligible"), Decimal("0"))
-                    r = {
-                        "ingredient": ing.name,
-                        "location": loc.location_code,
-                        "base_unit": ing.base_unit,
-                        "physical": float(phys),
-                        "available": float(avail),
-                    }
-                    if show_cost:
-                        r["unit_cost"] = float(ing.average_cost)
-                    rows.append(r)
-        else:
-            columns = ["sku", "ingredient", "base_unit", "available", "reorder_threshold", "needs_reorder"]
-            for ing in ings:
-                avail = sum(
-                    (
-                        Decimal(str(x.current_qty))
-                        for x in lots
-                        if x.ingredient_id == ing.id and x.state_code == "eligible" and loc_map[x.location_id].location_type in {"store", "prep"}
-                    ),
-                    Decimal("0"),
-                )
-                thresh = Decimal(str(ing.reorder_level))
-                rows.append(
-                    {
-                        "sku": ing.sku,
-                        "ingredient": ing.name,
-                        "base_unit": ing.base_unit,
-                        "available": float(avail),
-                        "reorder_threshold": float(thresh),
-                        "needs_reorder": avail <= thresh,
-                    }
-                )
-
-    elif report_code == "RPT-11":
-        columns = ["variant", "recognized_sales"] + (["actual_input_cost", "contribution", "margin_pct"] if show_cost else [])
-        variants = (await db.execute(select(Variant).where(Variant.tenant_id == ctx.tenant_id))).scalars().all()
-        items = {i.id: i for i in (await db.execute(select(MenuItem).where(MenuItem.tenant_id == ctx.tenant_id))).scalars().all()}
-        lines = (await db.execute(select(OrderLine).where(OrderLine.tenant_id == ctx.tenant_id, OrderLine.line_state != "voided"))).scalars().all()
-        usages = (await db.execute(select(UsageEvent).where(UsageEvent.tenant_id == ctx.tenant_id))).scalars().all()
-        tis = {ti.id: ti for ti in (await db.execute(select(TicketItem).where(TicketItem.tenant_id == ctx.tenant_id))).scalars().all()}
-        cost_by_line: dict[uuid.UUID, Decimal] = {}
-        for u in usages:
-            if u.ticket_item_id and u.ticket_item_id in tis:
-                lid = tis[u.ticket_item_id].line_id
-                cost_by_line[lid] = cost_by_line.get(lid, Decimal("0")) + (Decimal(str(u.quantity)) * Decimal(str(u.unit_cost)))
-        for v in variants:
-            v_lines = [l for l in lines if l.variant_id == v.id]
-            if not v_lines:
-                continue
-            sales = sum((Decimal("0") if l.is_comp else Decimal(str(l.unit_price)) * Decimal(str(l.billable_qty)) for l in v_lines), Decimal("0"))
-            cost = sum((cost_by_line.get(l.id, Decimal("0")) for l in v_lines), Decimal("0"))
-            itm = items.get(v.item_id)
-            row = {"variant": f"{itm.label_en if itm else 'Item'} ({v.size_code})", "recognized_sales": float(q_money(sales))}
-            if show_cost:
-                contrib = sales - cost
-                row["actual_input_cost"] = float(q_money(cost))
-                row["contribution"] = float(q_money(contrib))
-                row["margin_pct"] = float(q_money(contrib * Decimal("100") / sales)) if sales > 0 else 0.0
-            rows.append(row)
-
-    elif report_code == "RPT-12":
-        columns = ["reason", "quantity", "unit", "already_issued"] + (["cost"] if show_cost else [])
-        wastes = (await db.execute(select(Waste).where(Waste.tenant_id == ctx.tenant_id))).scalars().all()
-        for w in wastes:
-            if w.outlet_id and w.outlet_id not in scoped_outlets:
-                continue
-            r = {"reason": w.reason_code, "quantity": float(w.quantity), "unit": w.unit_code, "already_issued": w.already_issued}
-            if show_cost:
-                r["cost"] = float(q_money(w.cost_amount, "0.0001"))
-            rows.append(r)
-
-    elif report_code == "RPT-13":
-        columns = ["count_no", "ingredient_id", "expected", "counted", "variance", "pass_no"]
-        counts = (await db.execute(select(Count).where(Count.tenant_id == ctx.tenant_id))).scalars().all()
-        c_map = {c.id: c for c in counts if c.outlet_id is None or c.outlet_id in scoped_outlets}
-        clines = (
-            await db.execute(select(CountLine).where(CountLine.count_id.in_(list(c_map.keys())) if c_map else False))
-        ).scalars().all() if c_map else []
-        for cl in clines:
-            rows.append(
-                {
-                    "count_no": c_map[cl.count_id].doc_no,
-                    "ingredient_id": str(cl.ingredient_id)[:8],
-                    "expected": float(cl.expected_qty),
-                    "counted": float(cl.counted_qty),
-                    "variance": float(cl.variance_qty),
-                    "pass_no": cl.pass_no,
-                }
-            )
-
-    elif report_code == "RPT-14":
-        columns = ["po_no", "status", "currency", "total_amount", "receipts_posted"]
-        pos = (
-            await db.execute(select(PurchaseOrder).where(PurchaseOrder.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        for po in pos:
-            grns = (await db.execute(select(GoodsReceipt).where(GoodsReceipt.purchase_id == po.id, GoodsReceipt.status == "posted"))).scalars().all()
-            rows.append(
-                {
-                    "po_no": po.doc_no,
-                    "status": po.status,
-                    "currency": po.currency,
-                    "total_amount": float(q_money(po.total_amount)),
-                    "receipts_posted": len(grns),
-                }
-            )
-
-    elif report_code == "RPT-15":
-        columns = ["partner", "external_ref", "gross", "fees", "expected", "received", "shortage", "status"]
-        cos = (
-            await db.execute(select(ChannelOrder).where(ChannelOrder.outlet_id.in_(scoped_outlets) if scoped_outlets else False))
-        ).scalars().all() if scoped_outlets else []
-        co_map = {c.id: c for c in cos}
-        psets = (
-            await db.execute(select(PartnerSettlement).where(PartnerSettlement.channel_order_id.in_(list(co_map.keys())) if co_map else False))
-        ).scalars().all() if co_map else []
-        for ps in psets:
-            co = co_map[ps.channel_order_id]
-            rows.append(
-                {
-                    "partner": co.partner_code,
-                    "external_ref": co.external_ref,
-                    "gross": float(q_money(ps.gross)),
-                    "fees": float(q_money(ps.fee)),
-                    "expected": float(q_money(ps.net)),
-                    "received": float(q_money(ps.received or 0)),
-                    "shortage": float(q_money(ps.shortage)),
-                    "status": ps.status,
-                }
-            )
-
-    elif report_code == "RPT-16":
-        columns = ["customer_no", "member", "earned", "redeemed", "reversed", "current_balance"]
-        custs = (await db.execute(select(Customer).where(Customer.tenant_id == ctx.tenant_id))).scalars().all()
-        pevents = (await db.execute(select(PointEvent).where(PointEvent.tenant_id == ctx.tenant_id))).scalars().all()
-        for c in custs:
-            ce = [p for p in pevents if p.customer_id == c.id]
-            earned = sum(p.points for p in ce if p.event_type == "award")
-            redeemed = sum(abs(p.points) for p in ce if p.event_type == "redeem")
-            reversed_pts = sum(abs(p.points) for p in ce if p.event_type == "reverse")
-            rows.append(
-                {
-                    "customer_no": c.customer_no,
-                    "member": c.name,
-                    "earned": earned,
-                    "redeemed": redeemed,
-                    "reversed": reversed_pts,
-                    "current_balance": c.points_balance,
-                }
-            )
-
-    elif report_code == "RPT-17":
-        columns = ["transfer_no", "status", "lines_count", "discrepancy"]
-        trs = (await db.execute(select(Transfer).where(Transfer.tenant_id == ctx.tenant_id))).scalars().all()
-        for tr in trs:
-            rows.append(
-                {
-                    "transfer_no": tr.doc_no,
-                    "status": tr.status,
-                    "lines_count": len(tr.lines or []),
-                    "discrepancy": tr.discrepancy_summary or {},
-                }
-            )
-
-    elif report_code == "RPT-18":
-        columns = ["occurred_at", "action", "actor", "source", "reviewed_by"]
-        evs = (
-            await db.execute(
-                select(AuditEvent)
-                .where(AuditEvent.tenant_id == ctx.tenant_id)
-                .order_by(AuditEvent.occurred_at.desc())
-                .limit(200)
-            )
-        ).scalars().all()
-        for e in evs:
-            if e.outlet_id and e.outlet_id not in scoped_outlets:
-                continue
-            rows.append(
-                {
-                    "occurred_at": e.occurred_at.isoformat(),
-                    "action": e.action_code,
-                    "actor": e.actor_ref,
-                    "source": e.source_ref,
-                    "reviewed_by": e.reviewed_by or "—",
-                }
-            )
-
+    scope = Scope(db, ctx, outlets, date_from, date_to, ctx.can_view_cost)
+    rows = await BUILDERS[report_code](scope)
     return {
         "report_code": meta["code"],
         "title": meta["title"],
         "domain": meta["domain"],
-        "cost_visible": show_cost,
-        "scoped_outlets": [outlet_map[oid].code for oid in scoped_outlets if oid in outlet_map],
+        "cost_visible": scope.show_cost,
+        "scoped_outlets": sorted(o.code for o in outlets.values()),
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
         "cutoff_at": datetime.now(timezone.utc).isoformat(),
-        "columns": columns,
+        "columns": scope.columns,
         "row_count": len(rows),
         "rows": rows,
     }
+
+
+def _plain_cell(value: Any) -> Any:
+    """Text that starts like a formula is stored as text, so a guest's name can never run in a spreadsheet."""
+    if isinstance(value, (dict, list)):
+        value = str(value)
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@"}:
+        return "'" + value
+    return value
 
 
 def render_report_xlsx(title: str, columns: list[str], rows: list[dict[str, Any]]) -> bytes:
@@ -567,7 +738,7 @@ def render_report_xlsx(title: str, columns: list[str], rows: list[dict[str, Any]
         cell.alignment = Alignment(horizontal="left", vertical="center")
 
     for r in rows:
-        ws.append([r.get(c, "") if not isinstance(r.get(c), (dict, list)) else str(r.get(c)) for c in cols])
+        ws.append([_plain_cell(r.get(c)) for c in cols])
 
     for col in ws.columns:
         max_len = max((len(str(c.value or "")) for c in col), default=12)

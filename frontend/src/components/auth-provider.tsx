@@ -210,22 +210,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const unlockIdle = useCallback(
     async (password: string) => {
       if (!user) return;
-      const res = await apiFetch("/auth/login", {
-        method: "POST",
-        skipAuth: true,
-        body: JSON.stringify({
-          login_name: user.login_name,
-          password,
-          outlet_id: activeOutletId,
-          allow_password_only: true,
-        }),
-      });
-      if (res?.data?.access_token) {
-        applySessionBundle(res.data);
-      }
+      await apiFetch("/auth/unlock", { method: "POST", body: JSON.stringify({ password }) });
       setIdleLocked(false);
     },
-    [user, activeOutletId, applySessionBundle]
+    [user]
   );
 
   const logout = useCallback(async () => {

@@ -28,6 +28,56 @@ from app.services.common import record_audit_event
 router = APIRouter(tags=["M01 Auth & Account"])
 
 
+async def revoke_sessions(db: AsyncSession, user_id: uuid.UUID, keep: uuid.UUID | None = None) -> int:
+    """SEC-11: ends the open sessions of a person, optionally except the one in use."""
+    rows = (await db.execute(select(AuthSession).where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None)))).scalars().all()
+    ended = [s for s in rows if s.id != keep]
+    for s in ended:
+        s.revoked_at = datetime.now(timezone.utc)
+    return len(ended)
+
+
+def check_password_strength(password: str) -> None:
+    if len(password) < 8 or password.isalpha() or password.isdigit():
+        raise AppError(422, "WEAK_PASSWORD", "The password needs at least 8 characters, with letters and digits or signs.")
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+async def _log_sign_in(db: AsyncSession, request: Request, tenant_id: uuid.UUID, user: User | None, login_name: str, outcome: str, detail: str = "") -> None:
+    db.add(
+        LoginHistory(
+            tenant_id=tenant_id,
+            user_id=user.id if user else None,
+            login_name=login_name[:120],
+            outcome=outcome,
+            ip_address=request.client.host if request.client else "127.0.0.1",
+            user_agent=request.headers.get("user-agent", "Browser")[:250],
+            detail=detail,
+        )
+    )
+
+
+async def _refuse_if_locked(db: AsyncSession, request: Request, user: User) -> None:
+    if user.locked_until and datetime.now(timezone.utc) < _aware(user.locked_until):
+        await _log_sign_in(db, request, user.tenant_id, user, user.login_name, "locked", "Account locked")
+        await db.commit()
+        raise AppError(423, "ACCOUNT_LOCKED", "Account temporarily locked due to repeated failed sign-in attempts.")
+
+
+async def _count_failure(db: AsyncSession, request: Request, user: User, outcome: str) -> None:
+    """A wrong password and a wrong second factor count towards the same lock."""
+    user.failed_attempts += 1
+    if user.failed_attempts >= settings.MAX_FAILED_LOGIN_ATTEMPTS:
+        user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=settings.LOCKOUT_MINUTES)
+        user.failed_attempts = 0
+    await _log_sign_in(db, request, user.tenant_id, user, user.login_name, outcome, "Failed attempt")
+    await record_audit_event(db, user.tenant_id, user.login_name, "AUTH_LOGIN_FAILED", str(user.id), {"attempts": user.failed_attempts, "step": outcome})
+    await db.commit()
+
+
 async def _issue_session_bundle(
     db: AsyncSession,
     user: User,
@@ -126,6 +176,23 @@ async def _issue_session_bundle(
     }
 
 
+@router.post("/auth/unlock")
+async def unlock_terminal(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    ctx: CurrentUserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """SEC-10: continue the same session after the idle lock, so an earlier second factor stays valid."""
+    await _refuse_if_locked(db, request, ctx.user)
+    if not verify_password(str(payload.get("password") or ""), ctx.user.password_hash):
+        await _count_failure(db, request, ctx.user, "unlock_failed")
+        raise AppError(400, "INVALID_PASSWORD", "The password is incorrect.")
+    ctx.user.failed_attempts = 0
+    await db.commit()
+    return ok({"unlocked": True})
+
+
 @router.post("/auth/login")
 async def login(request: Request, payload: dict[str, Any] = Body(...), db: AsyncSession = Depends(get_db)):
     login_name = str(payload.get("login_name") or payload.get("username") or payload.get("email") or "").strip()
@@ -143,36 +210,21 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
         )
     ).scalars().first()
 
-    ip_addr = request.client.host if request.client else "127.0.0.1"
-    ua = request.headers.get("user-agent", "Browser")[:250]
-    now = datetime.now(timezone.utc)
-
     if not user:
+        tenant_id = (await db.execute(select(Tenant.id).limit(1))).scalar_one_or_none()
+        if tenant_id is not None:
+            await _log_sign_in(db, request, tenant_id, None, login_name, "failed", "Unknown login name")
+            await db.commit()
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid login name or password.")
 
     if not user.enabled:
-        db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="suspended", ip_address=ip_addr, user_agent=ua, detail="Suspended account"))
+        await _log_sign_in(db, request, user.tenant_id, user, login_name, "suspended", "Suspended account")
         await db.commit()
         raise AppError(403, "ACCOUNT_SUSPENDED", "Staff account has been disabled (FR-005).")
-
-    if user.locked_until:
-        lu = user.locked_until if user.locked_until.tzinfo else user.locked_until.replace(tzinfo=timezone.utc)
-        if now < lu:
-            db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="locked", ip_address=ip_addr, user_agent=ua, detail="Account locked"))
-            await db.commit()
-            raise AppError(423, "ACCOUNT_LOCKED", "Account temporarily locked due to repeated failed sign-in attempts.")
-
+    await _refuse_if_locked(db, request, user)
     if not verify_password(password, user.password_hash):
-        user.failed_attempts += 1
-        if user.failed_attempts >= settings.MAX_FAILED_LOGIN_ATTEMPTS:
-            user.locked_until = now + timedelta(minutes=settings.LOCKOUT_MINUTES)
-        db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="failed", ip_address=ip_addr, user_agent=ua, detail=f"Failed attempt #{user.failed_attempts}"))
-        await record_audit_event(db, user.tenant_id, login_name, "AUTH_LOGIN_FAILED", str(user.id), {"attempts": user.failed_attempts})
-        await db.commit()
+        await _count_failure(db, request, user, "failed")
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid login name or password.")
-
-    user.failed_attempts = 0
-    user.locked_until = None
 
     outlet_uuid = uuid.UUID(str(raw_outlet_id)) if raw_outlet_id else None
     terminal_uuid = uuid.UUID(str(raw_terminal_id)) if raw_terminal_id else None
@@ -181,8 +233,7 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
     if user.mfa_enabled and user.totp_secret:
         if totp_code:
             if not verify_totp_code(user.totp_secret, str(totp_code)):
-                db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="mfa_failed", ip_address=ip_addr, user_agent=ua))
-                await db.commit()
+                await _count_failure(db, request, user, "mfa_failed")
                 raise AppError(401, "INVALID_MFA_CODE", "Invalid 2FA authenticator code.")
             mfa_verified = True
         elif payload.get("allow_password_only"):
@@ -190,7 +241,7 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
             mfa_verified = False
         else:
             challenge_token = create_mfa_challenge_token(str(user.id), str(outlet_uuid) if outlet_uuid else None)
-            db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="mfa_challenge", ip_address=ip_addr, user_agent=ua))
+            await _log_sign_in(db, request, user.tenant_id, user, login_name, "mfa_challenge")
             await db.commit()
             return ok(
                 {
@@ -201,8 +252,10 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
                 }
             )
 
+    user.failed_attempts = 0
+    user.locked_until = None
     bundle = await _issue_session_bundle(db, user, mfa_verified, outlet_uuid, terminal_uuid, request)
-    db.add(LoginHistory(tenant_id=user.tenant_id, user_id=user.id, login_name=login_name, outcome="success", ip_address=ip_addr, user_agent=ua))
+    await _log_sign_in(db, request, user.tenant_id, user, login_name, "success")
     await db.commit()
     return ok(bundle)
 
@@ -227,11 +280,15 @@ async def verify_mfa_challenge(request: Request, payload: dict[str, Any] = Body(
     if not user or not user.enabled or not user.totp_secret:
         raise AppError(401, "INVALID_USER", "User inactive or 2FA not configured.")
 
+    await _refuse_if_locked(db, request, user)
     if not verify_totp_code(user.totp_secret, code):
+        await _count_failure(db, request, user, "mfa_failed")
         raise AppError(401, "INVALID_MFA_CODE", "Verification code is invalid.")
+    user.failed_attempts = 0
 
     outlet_uuid = uuid.UUID(str(claims["outlet_id"])) if claims.get("outlet_id") else None
     bundle = await _issue_session_bundle(db, user, True, outlet_uuid, None, request)
+    await _log_sign_in(db, request, user.tenant_id, user, user.login_name, "success", "Second factor")
     await db.commit()
     return ok(bundle)
 
@@ -374,9 +431,9 @@ async def change_own_password(
     new_pw = str(payload.get("new_password") or "")
     if not verify_password(cur_pw, ctx.user.password_hash):
         raise AppError(400, "INVALID_PASSWORD", "Current password is incorrect.")
-    if len(new_pw) < 8:
-        raise AppError(422, "WEAK_PASSWORD", "New password must be at least 8 characters.")
+    check_password_strength(new_pw)
     ctx.user.password_hash = hash_password(new_pw)
+    await revoke_sessions(db, ctx.user.id, keep=ctx.session_id)
     ctx.user.row_version += 1
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "PASSWORD_CHANGED", str(ctx.user.id), {"changed": True})
     await db.commit()
@@ -385,6 +442,8 @@ async def change_own_password(
 
 @router.post("/auth/2fa/setup")
 async def setup_totp_2fa(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    if ctx.user.mfa_enabled:
+        raise AppError(409, "MFA_ALREADY_ENABLED", "Turn two-factor sign-in off with a valid code before setting up a new device.")
     secret = generate_totp_secret()
     ctx.user.totp_secret = secret
     await db.commit()
@@ -432,6 +491,8 @@ async def disable_totp_2fa(
     db: AsyncSession = Depends(get_db),
 ):
     code = str(payload.get("code") or "")
+    if ctx.admin_2fa_required and ctx.can("IAM", "update"):
+        raise AppError(409, "MFA_REQUIRED_BY_POLICY", "The business requires two-factor sign-in for administrators.")
     if ctx.user.totp_secret and not verify_totp_code(ctx.user.totp_secret, code):
         raise AppError(400, "INVALID_MFA_CODE", "Valid TOTP code is required to disable 2FA.")
     ctx.user.mfa_enabled = False

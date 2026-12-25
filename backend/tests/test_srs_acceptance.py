@@ -1,45 +1,13 @@
+import io
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import io
-import os
+
 import pyotp
 import pytest
-import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from httpx import AsyncClient
 
-os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
-os.environ["AUTO_SEED"] = "false"
-
-from app.core.database import Base, get_db  # noqa: E402
-from app.main import app  # noqa: E402
-from app.services.common import compute_trading_date, convert_to_base_unit  # noqa: E402
-from app.services.seed import seed_initial_data  # noqa: E402
-
-
-@pytest_asyncio.fixture
-async def client_and_db(tmp_path):
-    db_file = tmp_path / "test_cfms.sqlite"
-    test_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
-    TestSession = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
-
-    async with test_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-    async with TestSession() as session:
-        await seed_initial_data(session)
-
-    async def _override_get_db():
-        async with TestSession() as s:
-            yield s
-
-    app.dependency_overrides[get_db] = _override_get_db
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        yield ac, TestSession
-
-    app.dependency_overrides.clear()
-    await test_engine.dispose()
+from app.services.common import compute_trading_date, convert_to_base_unit
+from app.services.provider_signature import sign_event
 
 
 async def _login(ac: AsyncClient, login_name: str, password: str = "Admin@2026!", **extra) -> dict:
@@ -57,6 +25,13 @@ def _hdr(token: str, outlet_id: str | None = None, terminal_id: str | None = Non
     if idem:
         h["Idempotency-Key"] = idem
     return h
+
+
+async def _provider_callback(ac: AsyncClient, token: str, outlet_id: str, event: dict):
+    """The provider signs its confirmation (SEC-17); an unsigned one is refused."""
+    event = {"merchant_code": "ICTBMC", **event}
+    headers = {**_hdr(token, outlet_id), "X-Provider-Signature": sign_event(event)}
+    return await ac.post("/api/v1/payment-events/ingest", headers=headers, json=event)
 
 
 @pytest.mark.asyncio
@@ -280,19 +255,11 @@ async def test_03_worked_counter_flow_pricing_kds_fefo_and_split_tenders(client_
         )
     ).json()["data"]
 
-    mismatch_cb = await ac.post(
-        "/api/v1/payment-events/ingest",
-        headers=_hdr(tok, pp01_id),
-        json={"provider_ref": "QR-REF-A018", "event_key": "ev-bad-5", "amount": 5.0, "currency": "USD"},
-    )
+    mismatch_cb = await _provider_callback(ac, tok, pp01_id, {"provider_ref": "QR-REF-A018", "event_key": "ev-bad-5", "amount": 5.0, "currency": "USD"})
     assert mismatch_cb.status_code == 409
 
     for _ in range(5):
-        ok_cb = await ac.post(
-            "/api/v1/payment-events/ingest",
-            headers=_hdr(tok, pp01_id),
-            json={"provider_ref": "QR-REF-A018", "event_key": "ev-ok-6", "amount": 6.0, "currency": "USD"},
-        )
+        ok_cb = await _provider_callback(ac, tok, pp01_id, {"provider_ref": "QR-REF-A018", "event_key": "ev-ok-6", "amount": 6.0, "currency": "USD"})
         assert ok_cb.status_code == 200
 
     chk_settled = (await ac.get(f"/api/v1/checks/{check_id}", headers=_hdr(tok, pp01_id))).json()["data"]

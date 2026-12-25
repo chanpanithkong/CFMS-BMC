@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 import uuid
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -131,6 +131,16 @@ class Refund(Base, DocMixin):
 
 class Shift(Base, DocMixin):
     __tablename__ = "shifts"
+    __table_args__ = (
+        Index(
+            "uq_live_shift_per_drawer",
+            "terminal_id",
+            "currency",
+            unique=True,
+            postgresql_where=text("status IN ('open', 'counted')"),
+            sqlite_where=text("status IN ('open', 'counted')"),
+        ),
+    )
 
     outlet_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("outlets.id"), nullable=False, index=True)
     terminal_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("terminals.id"), nullable=False, index=True)

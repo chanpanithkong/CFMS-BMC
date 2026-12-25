@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import uuid
 from fastapi import Depends, Header, Request
@@ -6,6 +6,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit_trail import bind_actor
 from app.core.database import get_db
 from app.core.exceptions import AppError
 from app.core.rbac import (
@@ -16,8 +17,9 @@ from app.core.rbac import (
     role_can_see_cost,
     role_can_see_delivery_pii,
 )
+from app.core.scope import bind_scope
 from app.core.security import decode_token
-from app.models.iam_mnu_prc import AuthSession, Grant, Outlet, RolePermission, Terminal, User
+from app.models.iam_mnu_prc import AuthSession, Grant, RolePermission, Tenant, Terminal, User
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -33,6 +35,10 @@ class CurrentUserContext:
     mfa_verified: bool
     terminal_id: uuid.UUID | None
     session_id: uuid.UUID | None
+    # Outlets where the caller holds every role that is active now; reads and reports never go beyond these.
+    scope_outlet_ids: list[uuid.UUID] = field(default_factory=list)
+    # Business setting: administrative work needs a second factor from everyone, also from staff who did not set one up.
+    admin_2fa_required: bool = False
 
     @property
     def can_view_cost(self) -> bool:
@@ -41,6 +47,11 @@ class CurrentUserContext:
     @property
     def can_view_delivery_pii(self) -> bool:
         return role_can_see_delivery_pii(self.role_codes)
+
+    @property
+    def can_view_bills(self) -> bool:
+        """Kitchen staff see preparation details only: no totals, tenders or guest data (NFR-34 / SEC-04)."""
+        return self.can("BIL", "view")
 
     def can(self, module_code: str, action: str) -> bool:
         mod = module_code.upper()
@@ -85,6 +96,15 @@ async def compute_effective_permissions(
     return merged
 
 
+def grant_is_effective(grant: Grant, now: datetime) -> bool:
+    """A role assignment counts from valid_from up to, but not at, valid_until (FR-008)."""
+    start = grant.valid_from if grant.valid_from.tzinfo else grant.valid_from.replace(tzinfo=timezone.utc)
+    end = grant.valid_until
+    if end is not None and end.tzinfo is None:
+        end = end.replace(tzinfo=timezone.utc)
+    return start <= now and (end is None or now < end)
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
@@ -95,8 +115,6 @@ async def get_current_user(
     token_str: str | None = None
     if credentials and credentials.credentials:
         token_str = credentials.credentials
-    elif "token" in request.query_params:
-        token_str = request.query_params.get("token")
 
     if not token_str:
         raise AppError(401, "AUTH_REQUIRED", "Authentication token is required.")
@@ -171,17 +189,7 @@ async def get_current_user(
         )
     ).scalars().all()
 
-    valid_grants: list[Grant] = []
-    for g in grants:
-        vf = g.valid_from if g.valid_from.tzinfo else g.valid_from.replace(tzinfo=timezone.utc)
-        if now < vf:
-            continue
-        if g.valid_until is not None:
-            vu = g.valid_until if g.valid_until.tzinfo else g.valid_until.replace(tzinfo=timezone.utc)
-            # Half-open window [valid_from, valid_until): expires at exact configured instant (AC-008)
-            if now >= vu:
-                continue
-        valid_grants.append(g)
+    valid_grants = [g for g in grants if grant_is_effective(g, now)]
 
     authorized_outlets = sorted({g.outlet_id for g in valid_grants}, key=str)
 
@@ -231,6 +239,13 @@ async def get_current_user(
     permissions = await compute_effective_permissions(db, user.tenant_id, active_roles)
     mfa_verified = bool(payload.get("mfa_verified", False))
 
+    roles_by_outlet: dict[uuid.UUID, set[str]] = {}
+    for g in valid_grants:
+        roles_by_outlet.setdefault(g.outlet_id, set()).add(g.role_code)
+    scope_outlets = [oid for oid in authorized_outlets if set(active_roles) <= roles_by_outlet[oid]]
+    bind_scope(db, user.tenant_id, scope_outlets)
+    bind_actor(db, user.login_name, user.id, active_outlet_id)
+
     return CurrentUserContext(
         user=user,
         tenant_id=user.tenant_id,
@@ -241,6 +256,8 @@ async def get_current_user(
         mfa_verified=mfa_verified,
         terminal_id=terminal_uuid,
         session_id=session_uuid,
+        scope_outlet_ids=scope_outlets,
+        admin_2fa_required=bool((await db.execute(select(Tenant.require_admin_2fa).where(Tenant.id == user.tenant_id))).scalar_one_or_none()),
     )
 
 
@@ -273,7 +290,7 @@ def require_permission(module_or_spec: str, action: str | None = None, require_2
             require_2fa
             or (mod_code == "IAM" and resolved_action in {"create", "update", "delete", "execute", "manage"})
         )
-        if is_admin_mutation and ctx.user.mfa_enabled and not ctx.mfa_verified:
+        if is_admin_mutation and (ctx.user.mfa_enabled or ctx.admin_2fa_required) and not ctx.mfa_verified:
             raise AppError(
                 403,
                 "MFA_REQUIRED",

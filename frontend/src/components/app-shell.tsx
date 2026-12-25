@@ -53,9 +53,9 @@ interface NavGroup {
   items: NavItem[];
 }
 
-const PRIMARY_WORKSPACES: { label: string; href: string; icon: React.ComponentType<{ className?: string }>; module?: string }[] = [
+const PRIMARY_WORKSPACES: { label: string; href: string; icon: React.ComponentType<{ className?: string }>; module?: string; action?: string }[] = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
-  { label: "Point of Sale", href: "/ord/workspace", icon: ShoppingCart, module: "ORD" },
+  { label: "Point of Sale", href: "/ord/workspace", icon: ShoppingCart, module: "ORD", action: "create" },
   { label: "Kitchen & Bar Display", href: "/kds/workspace", icon: ChefHat, module: "KDS" },
   { label: "Billing & Split", href: "/bil/workspace", icon: Receipt, module: "BIL" },
   { label: "Register & Shifts", href: "/fin/workspace", icon: Wallet, module: "FIN" },
@@ -346,7 +346,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const fxRate = Number(tenant?.usd_to_khr_rate || 4000);
 
-  const visibleWorkspaces = PRIMARY_WORKSPACES.filter((w) => !w.module || can(w.module, "view"));
+  const visibleWorkspaces = PRIMARY_WORKSPACES.filter((w) => !w.module || can(w.module, w.action || "view"));
   const visibleGroups = MODULE_GROUPS.filter((g) => !g.module || can(g.module, "view"));
 
   const markAllRead = async () => {
@@ -498,7 +498,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top Enterprise Header */}
         <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-border bg-card/90 px-4 backdrop-blur-md lg:px-6">
-          <div className="flex items-center gap-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
@@ -511,17 +511,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="khmer-safe flex items-center gap-2.5 rounded-xl border border-border bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              className="khmer-safe flex min-w-0 items-center gap-2.5 rounded-xl border border-border bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
             >
-              <Search className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{tr("Search orders, receipts, menu, SKU...")}</span>
-              <kbd className="rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden truncate sm:inline">{tr("Search orders, receipts, menu, SKU...")}</span>
+              <kbd className="shrink-0 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-semibold">
                 Ctrl+K
               </kbd>
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
             {/* Quick Create Popover */}
             <div ref={quickRef} className="relative">
               <Button
@@ -535,14 +535,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               {quickOpen ? (
                 <div className="absolute right-0 mt-2 w-56 rounded-2xl border border-border bg-card p-1.5 shadow-xl">
                   {[
-                    { label: "New Counter Order (POS)", href: "/ord/workspace", mod: "ORD" },
-                    { label: "Seat Dining Table", href: "/flr/dining-tables", mod: "FLR" },
-                    { label: "Open Bar & Kitchen KDS", href: "/kds/workspace", mod: "KDS" },
-                    { label: "Create Menu Item", href: "/mnu/menu-items", mod: "MNU" },
-                    { label: "New Purchase Order", href: "/pur/purchase-orders", mod: "PUR" },
-                    { label: "Start Register Shift", href: "/fin/workspace", mod: "FIN" },
+                    { label: "New Counter Order (POS)", href: "/ord/workspace", mod: "ORD", action: "create" },
+                    { label: "Seat Dining Table", href: "/flr/dining-tables", mod: "FLR", action: "execute" },
+                    { label: "Open Bar & Kitchen KDS", href: "/kds/workspace", mod: "KDS", action: "view" },
+                    { label: "Create Menu Item", href: "/mnu/menu-items", mod: "MNU", action: "create" },
+                    { label: "New Purchase Order", href: "/pur/purchase-orders", mod: "PUR", action: "create" },
+                    { label: "Start Register Shift", href: "/fin/workspace", mod: "FIN", action: "execute" },
                   ]
-                    .filter((x) => can(x.mod, "view"))
+                    .filter((x) => can(x.mod, x.action))
                     .map((act) => (
                       <button
                         key={act.href}

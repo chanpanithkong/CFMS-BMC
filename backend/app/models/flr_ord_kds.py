@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 import uuid
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -33,6 +33,9 @@ class DiningTable(Base, MasterMixin):
 
 class TableSession(Base, DocMixin):
     __tablename__ = "table_sessions"
+    __table_args__ = (
+        Index("uq_open_session_per_table", "table_id", unique=True, postgresql_where=text("status = 'open'"), sqlite_where=text("status = 'open'")),
+    )
 
     outlet_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey("outlets.id"), nullable=True, index=True)
     table_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("dining_tables.id"), nullable=False, index=True)

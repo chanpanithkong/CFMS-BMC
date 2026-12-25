@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, Header, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.crud_helpers import apply_outlet_scope, check_row_version, entity_history_response, paginate_query
+from app.api.v1.crud_helpers import apply_outlet_scope, check_row_version, entity_history_response, paginate_query, target_outlet_id
 from app.core.database import get_db
 from app.core.deps import CurrentUserContext, require_permission
 from app.core.exceptions import AppError
@@ -29,7 +29,7 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     UsageEvent,
     Waste,
 )
-from app.schemas.common import ok, serialize_model
+from app.schemas.common import ok, page_response, serialize_model
 from app.services.common import (
     check_idempotency,
     compute_trading_date,
@@ -57,6 +57,80 @@ def _mask_cost_dict(d: dict[str, Any], ctx: CurrentUserContext) -> dict[str, Any
             if k in d:
                 d[k] = None
     return d
+
+
+# ─── Shared stock rules ────────────────────────────────────────────────────
+
+def _parse_ts(value: Any) -> datetime | None:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
+
+
+async def _trading_today(db: AsyncSession, outlet_id: uuid.UUID) -> date:
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == outlet_id))).scalar_one()
+    return compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff)
+
+
+def _is_usable(lot: Lot, today: date) -> bool:
+    """FR-084: only eligible lots that are in date and already released count as available."""
+    released = _as_utc(lot.eligible_from)
+    return (
+        lot.state_code == "eligible"
+        and (lot.expiry is None or lot.expiry >= today)
+        and (released is None or released <= datetime.now(timezone.utc))
+    )
+
+
+async def _take_first_expiring(
+    db: AsyncSession, ingredient: Ingredient, location_ids: list[uuid.UUID], quantity: Decimal, today: date
+) -> list[tuple[Lot, Decimal]]:
+    """FR-083: take stock from the earliest expiring usable lots; nothing changes when there is not enough."""
+    lots = (
+        await db.execute(
+            select(Lot).where(Lot.location_id.in_(location_ids), Lot.ingredient_id == ingredient.id, Lot.current_qty > 0).with_for_update()
+        )
+    ).scalars().all()
+    usable = sorted((x for x in lots if _is_usable(x, today)), key=lambda x: (x.expiry or date.max, str(x.received_at), str(x.id)))
+    plan: list[tuple[Lot, Decimal]] = []
+    missing = quantity
+    for lot in usable:
+        if missing <= Decimal("0"):
+            break
+        take = min(Decimal(str(lot.current_qty)), missing)
+        plan.append((lot, take))
+        missing = q_qty(missing - take)
+    if missing > Decimal("0"):
+        raise AppError(409, "INGREDIENT_SHORTAGE", f"Short by {missing.normalize():f} {ingredient.base_unit} of {ingredient.name}.")
+    for lot, take in plan:
+        lot.current_qty = q_qty(Decimal(str(lot.current_qty)) - take)
+        lot.row_version += 1
+    return plan
+
+
+async def _refresh_average_cost(db: AsyncSession, ingredient_id: uuid.UUID) -> None:
+    """Average cost of what is on hand, weighted by quantity."""
+    rows = (
+        await db.execute(
+            select(Lot.current_qty, Lot.unit_cost).where(Lot.ingredient_id == ingredient_id, Lot.current_qty > 0).execution_options(all_outlets=True)
+        )
+    ).all()
+    quantity = sum((Decimal(str(q)) for q, _ in rows), Decimal("0"))
+    if quantity > Decimal("0"):
+        value = sum((Decimal(str(q)) * Decimal(str(c)) for q, c in rows), Decimal("0"))
+        ing = (await db.execute(select(Ingredient).where(Ingredient.id == ingredient_id))).scalar_one()
+        ing.average_cost = (value / quantity).quantize(Decimal("0.000001"))
+
+
+async def _lot_outlet_id(db: AsyncSession, lot: Lot) -> uuid.UUID:
+    return (await db.execute(select(Location.outlet_id).where(Location.id == lot.location_id))).scalar_one()
+
+
+async def _require_draft_recipe(db: AsyncSession, recipe_id: uuid.UUID) -> Recipe:
+    rec = (await db.execute(select(Recipe).where(Recipe.id == recipe_id))).scalar_one_or_none()
+    if not rec:
+        raise AppError(404, "NOT_FOUND", "Recipe not found.")
+    if rec.status != "draft":
+        raise AppError(409, "RECIPE_PUBLISHED_IMMUTABLE", "Create a new recipe revision to change its ingredients (FR-073).")
+    return rec
 
 
 # ─── M09 Recipes (API-REC-001..007) ────────────────────────────────────────
@@ -113,6 +187,10 @@ async def create_recipe(
     vid = uuid.UUID(str(payload["variant_id"])) if payload.get("variant_id") else None
     out_ing = uuid.UUID(str(payload["output_ingredient_id"])) if payload.get("output_ingredient_id") else None
     next_rev = int(payload.get("revision", 1))
+    if not vid and not out_ing:
+        raise AppError(422, "RECIPE_TARGET_REQUIRED", "A recipe belongs to a menu size or to a prepared ingredient.")
+    if q_qty(payload.get("servings", 1)) <= Decimal("0"):
+        raise AppError(422, "INVALID_SERVINGS", "Servings must be more than zero.")
     if vid and "revision" not in payload:
         max_r = (await db.execute(select(func.coalesce(func.max(Recipe.revision), 0)).where(Recipe.variant_id == vid))).scalar_one()
         next_rev = int(max_r) + 1
@@ -136,12 +214,11 @@ async def create_recipe(
             else None
         ),
         yield_unit=str(payload.get("yield_unit") or "serving"),
-        status=str(payload.get("status") or "draft"),
+        # Always a draft first; it goes live through publish, once it has ingredients (FR-074).
+        status="draft",
     )
     db.add(rec)
     await db.flush()
-    if rec.status == "published":
-        await _validate_no_overlapping_recipe(db, rec)
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "RECIPE_CREATED", str(rec.id), serialize_model(rec))
     await db.commit()
     return ok(serialize_model(rec))
@@ -198,15 +275,26 @@ async def publish_recipe(
     rec = (await db.execute(select(Recipe).where(Recipe.id == recipe_id, Recipe.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not rec:
         raise AppError(404, "NOT_FOUND", "Recipe not found.")
+    if rec.status != "draft":
+        raise AppError(409, "INVALID_STATE", f"A {rec.status} recipe cannot be published; create a new revision (FR-073).")
+    if not (await db.execute(select(Component.id).where(Component.recipe_id == rec.id).limit(1))).first():
+        raise AppError(409, "RECIPE_HAS_NO_INGREDIENTS", "Add at least one ingredient before publishing.")
     if payload.get("auto_retire_prior") and rec.variant_id:
         priors = (
             await db.execute(
                 select(Recipe).where(Recipe.variant_id == rec.variant_id, Recipe.status == "published", Recipe.id != rec.id)
             )
         ).scalars().all()
+        now = datetime.now(timezone.utc)
+        if _as_utc(rec.valid_from) < now:
+            rec.valid_from = now
         for p in priors:
-            p.status = "retired"
+            # A new version planned for later leaves the current one in use until then.
+            if _as_utc(rec.valid_from) <= now:
+                p.status = "retired"
             p.valid_until = rec.valid_from
+            p.row_version += 1
+        await db.flush()
     await _validate_no_overlapping_recipe(db, rec)
     rec.status = "published"
     rec.row_version += 1
@@ -224,6 +312,8 @@ async def retire_recipe(
     rec = (await db.execute(select(Recipe).where(Recipe.id == recipe_id, Recipe.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not rec:
         raise AppError(404, "NOT_FOUND", "Recipe not found.")
+    if rec.status != "published":
+        raise AppError(409, "INVALID_STATE", "Only a published recipe can be retired.")
     rec.status = "retired"
     rec.valid_until = datetime.now(timezone.utc)
     rec.row_version += 1
@@ -270,7 +360,10 @@ async def create_component(
     if not rec or not ing:
         raise AppError(404, "NOT_FOUND", "Recipe or ingredient not found.")
 
+    await _require_draft_recipe(db, rid)
     qty = q_qty(payload["quantity"])
+    if qty <= Decimal("0") or Decimal(str(payload.get("loss_factor") or 0)) < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Quantity must be more than zero and the loss factor cannot be negative.")
     unit_code = str(payload.get("unit_code") or ing.base_unit)
     base_qty = convert_to_base_unit(qty, unit_code, ing.base_unit)
 
@@ -314,8 +407,11 @@ async def update_component(
     if not c:
         raise AppError(404, "NOT_FOUND", "Component not found.")
     check_row_version(c, payload)
+    await _require_draft_recipe(db, c.recipe_id)
     ing = (await db.execute(select(Ingredient).where(Ingredient.id == c.ingredient_id))).scalar_one()
     new_qty = q_qty(payload.get("quantity", c.quantity))
+    if new_qty <= Decimal("0") or Decimal(str(payload.get("loss_factor") or 0)) < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Quantity must be more than zero and the loss factor cannot be negative.")
     new_unit = str(payload.get("unit_code") or c.unit_code)
     convert_to_base_unit(new_qty, new_unit, ing.base_unit)
     c.quantity = new_qty
@@ -353,6 +449,15 @@ async def component_history(
     return await entity_history_response(db, ctx.tenant_id, comp_id)
 
 
+async def _require_stock_location(db: AsyncSession, location_id: uuid.UUID, outlet_id: uuid.UUID | None = None) -> Location:
+    loc = (await db.execute(select(Location).where(Location.id == location_id))).scalar_one_or_none()
+    if not loc or (outlet_id and loc.outlet_id != outlet_id):
+        raise AppError(404, "LOCATION_NOT_FOUND", "Stock location not found at this outlet.")
+    if not loc.active or loc.location_type not in {"store", "prep"}:
+        raise AppError(409, "LOCATION_NOT_USABLE", "Choose an active store or prep location (FR-087).")
+    return loc
+
+
 # ─── M09 Prep Batches (API-REC-014..020) ───────────────────────────────────
 
 @router.get("/prep-batches")
@@ -376,7 +481,14 @@ async def create_prep_batch(
     actual = q_qty(payload.get("actual_yield", 0))
     if actual <= Decimal("0"):
         raise AppError(422, "ZERO_BATCH_YIELD", "Prep batch actual_yield must be strictly positive (WF-10 / Section 17).")
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    if q_qty(payload.get("planned_yield", actual)) <= Decimal("0") or Decimal(str(payload.get("total_cost") or 0)) < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Planned yield must be more than zero and cost cannot be negative.")
+    recipe = (await db.execute(select(Recipe).where(Recipe.id == uuid.UUID(str(payload["recipe_id"]))))).scalar_one_or_none()
+    if not recipe or recipe.status != "published" or not recipe.output_ingredient_id:
+        raise AppError(422, "INVALID_BATCH_RECIPE", "Choose a published recipe that produces a prepared ingredient (FR-077).")
+    oid = target_outlet_id(ctx, payload)
+    if payload.get("location_id"):
+        await _require_stock_location(db, uuid.UUID(str(payload["location_id"])), oid)
     outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "BAT")
 
@@ -450,7 +562,9 @@ async def post_prep_batch(
     if not pb:
         raise AppError(404, "NOT_FOUND", "Prep batch not found.")
     if pb.status == "posted":
-        return ok(serialize_model(pb))
+        return ok(_mask_cost_dict(serialize_model(pb), ctx))
+    if pb.status != "draft":
+        raise AppError(409, "INVALID_STATE", "A reversed batch cannot be posted again; record a new batch.")
     if Decimal(str(pb.actual_yield)) <= Decimal("0"):
         raise AppError(422, "ZERO_BATCH_YIELD", "Zero output cannot create a sellable batch (WF-10).")
 
@@ -459,7 +573,13 @@ async def post_prep_batch(
     loc = (
         (await db.execute(select(Location).where(Location.id == pb.location_id))).scalar_one_or_none()
         if pb.location_id
-        else (await db.execute(select(Location).where(Location.outlet_id == oid, Location.location_type.in_(["prep", "store"])))).scalars().first()
+        else (
+            await db.execute(
+                select(Location)
+                .where(Location.outlet_id == oid, Location.location_type.in_(["prep", "store"]), Location.active.is_(True))
+                .order_by(Location.location_type.asc(), Location.location_code.asc())
+            )
+        ).scalars().first()
     )
     if not loc:
         raise AppError(409, "LOCATION_REQUIRED", "No stock location found for prep batch output.")
@@ -470,24 +590,20 @@ async def post_prep_batch(
 
     if comps:
         calc_cost = Decimal("0")
+        today = await _trading_today(db, oid)
+        source_ids = list(
+            (
+                await db.execute(
+                    select(Location.id).where(Location.outlet_id == oid, Location.location_type.in_(["prep", "store"]), Location.active.is_(True))
+                )
+            ).scalars()
+        )
         scale = Decimal(str(pb.planned_yield)) / Decimal(str(rec.servings)) if Decimal(str(rec.servings)) > 0 else Decimal("1")
         for comp in comps:
             ing = (await db.execute(select(Ingredient).where(Ingredient.id == comp.ingredient_id))).scalar_one()
-            req = q_qty(convert_to_base_unit(comp.quantity, comp.unit_code, ing.base_unit) * scale)
-            lots = (
-                await db.execute(
-                    select(Lot)
-                    .where(Lot.ingredient_id == ing.id, Lot.state_code == "eligible", Lot.current_qty > 0)
-                    .order_by(Lot.expiry.asc(), Lot.received_at.asc())
-                    .with_for_update()
-                )
-            ).scalars().all()
-            rem = req
-            for l in lots:
-                if rem <= Decimal("0"):
-                    break
-                take = min(Decimal(str(l.current_qty)), rem)
-                l.current_qty = q_qty(Decimal(str(l.current_qty)) - take)
+            loss = Decimal("1") + Decimal(str(comp.loss_factor or 0))
+            req = q_qty(convert_to_base_unit(comp.quantity, comp.unit_code, ing.base_unit) * scale * loss)
+            for l, take in await _take_first_expiring(db, ing, source_ids, req, today):
                 mov = Movement(
                     tenant_id=ctx.tenant_id,
                     outlet_id=oid,
@@ -510,23 +626,20 @@ async def post_prep_batch(
                         lot_id=l.id,
                         quantity=take,
                         unit_cost=l.unit_cost,
-                        event_key=f"batch:{pb.id}:{ing.id}:{l.id}",
+                        event_key=f"batch:{pb.id}:{comp.id}:{l.id}",
                         component_id=comp.id,
                         movement_id=mov.id,
                     )
                 )
                 calc_cost += take * Decimal(str(l.unit_cost))
-                rem = q_qty(rem - take)
-            if rem > Decimal("0"):
-                raise AppError(409, "INGREDIENT_SHORTAGE", f"Short by {rem} {ing.base_unit} of {ing.name} for prep batch.")
         total_input_cost = calc_cost
-
-    if payload.get("total_cost") is not None:
+    elif payload.get("total_cost") is not None:
+        # Only a recipe without listed ingredients relies on a typed cost; otherwise the lots decide it (FR-078).
         total_input_cost = Decimal(str(payload["total_cost"]))
 
     unit_cost = (total_input_cost / Decimal(str(pb.actual_yield))).quantize(Decimal("0.000001"))
 
-    out_ing_id = rec.output_ingredient_id or (uuid.UUID(str(payload["output_ingredient_id"])) if payload.get("output_ingredient_id") else None)
+    out_ing_id = rec.output_ingredient_id
     if out_ing_id:
         out_lot = Lot(
             tenant_id=ctx.tenant_id,
@@ -555,6 +668,7 @@ async def post_prep_batch(
             )
         )
         pb.output_lot_id = out_lot.id
+        await _refresh_average_cost(db, out_ing_id)
 
     pb.total_cost = total_input_cost
     pb.unit_cost = unit_cost
@@ -578,11 +692,32 @@ async def reverse_prep_batch(
     cached = await check_idempotency(db, ctx.tenant_id, f"prep_batch_rev:{batch_id}", idempotency_key, payload)
     if cached is not None:
         return cached
-    pb = (await db.execute(select(PrepBatch).where(PrepBatch.id == batch_id, PrepBatch.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    pb = (
+        await db.execute(select(PrepBatch).where(PrepBatch.id == batch_id, PrepBatch.tenant_id == ctx.tenant_id).with_for_update())
+    ).scalar_one_or_none()
     if not pb or pb.status != "posted":
         raise AppError(409, "INVALID_STATE", "Only posted prep batches can be reversed.")
+    # The raw ingredients return to the lots they came from
+    for u in (await db.execute(select(UsageEvent).where(UsageEvent.batch_id == pb.id))).scalars().all():
+        lot = (await db.execute(select(Lot).where(Lot.id == u.lot_id).with_for_update())).scalar_one()
+        lot.current_qty = q_qty(Decimal(str(lot.current_qty)) + Decimal(str(u.quantity)))
+        lot.row_version += 1
+        db.add(
+            Movement(
+                tenant_id=ctx.tenant_id,
+                outlet_id=pb.outlet_id,
+                created_by=ctx.user.id,
+                lot_id=lot.id,
+                signed_qty=Decimal(str(u.quantity)),
+                source_ref=f"REV:{pb.doc_no}",
+                event_type="reversal",
+                reversal_id=u.movement_id,
+            )
+        )
     if pb.output_lot_id:
-        out_lot = (await db.execute(select(Lot).where(Lot.id == pb.output_lot_id))).scalar_one()
+        out_lot = (await db.execute(select(Lot).where(Lot.id == pb.output_lot_id).with_for_update())).scalar_one()
+        if Decimal(str(out_lot.current_qty)) != Decimal(str(pb.actual_yield)):
+            raise AppError(409, "BATCH_ALREADY_USED", "Part of this batch was already used; correct the rest with a stock count.")
         out_lot.current_qty = Decimal("0")
         db.add(
             Movement(
@@ -597,7 +732,7 @@ async def reverse_prep_batch(
         )
     pb.status = "reversed"
     pb.row_version += 1
-    res = ok(serialize_model(pb))
+    res = ok(_mask_cost_dict(serialize_model(pb), ctx))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"prep_batch_rev:{batch_id}", idempotency_key, payload, res)
     await db.commit()
     return res
@@ -653,7 +788,7 @@ async def post_manual_usage_event(
     if cached is not None:
         return cached
     lot = (await db.execute(select(Lot).where(Lot.id == uuid.UUID(str(payload["lot_id"])), Lot.tenant_id == ctx.tenant_id).with_for_update())).scalar_one_or_none()
-    if not lot or lot.state_code != "eligible":
+    if not lot or not _is_usable(lot, await _trading_today(db, await _lot_outlet_id(db, lot))):
         raise AppError(409, "LOT_NOT_ELIGIBLE", "Selected lot is quarantined, expired, or missing (FR-084).")
     qty = q_qty(payload["quantity"])
     if qty <= Decimal("0") or Decimal(str(lot.current_qty)) < qty:
@@ -661,7 +796,7 @@ async def post_manual_usage_event(
     lot.current_qty = q_qty(Decimal(str(lot.current_qty)) - qty)
     mov = Movement(
         tenant_id=ctx.tenant_id,
-        outlet_id=ctx.active_outlet_id,
+        outlet_id=await _lot_outlet_id(db, lot),
         created_by=ctx.user.id,
         lot_id=lot.id,
         signed_qty=-qty,
@@ -673,7 +808,7 @@ async def post_manual_usage_event(
     ue = UsageEvent(
         id=event_id,
         tenant_id=ctx.tenant_id,
-        outlet_id=ctx.active_outlet_id,
+        outlet_id=mov.outlet_id,
         created_by=ctx.user.id,
         ingredient_id=lot.ingredient_id,
         lot_id=lot.id,
@@ -684,7 +819,7 @@ async def post_manual_usage_event(
     )
     db.add(ue)
     await db.flush()
-    res = ok(serialize_model(ue))
+    res = ok(_mask_cost_dict(serialize_model(ue), ctx))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"usage_post:{event_id}", idempotency_key, payload, res)
     await db.commit()
     return res
@@ -708,6 +843,10 @@ async def reverse_usage_event(
     reason = str(payload.get("reason") or "").strip()
     if not reason:
         raise AppError(422, "REASON_REQUIRED", "Reversal reason is mandatory (FR-080).")
+    if ue.ticket_item_id is not None or ue.batch_id is not None:
+        raise AppError(
+            409, "INGREDIENTS_CONSUMED", "Ingredients used in a preparation stay used; only a mistaken manual issue can be reversed (FR-080)."
+        )
 
     already_rev = (await db.execute(select(Movement).where(Movement.reversal_id == ue.movement_id))).scalar_one_or_none()
     if already_rev:
@@ -728,7 +867,7 @@ async def reverse_usage_event(
     db.add(rev_mov)
     await db.flush()
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "USAGE_ISSUE_REVERSED", str(ue.id), {"reason": reason, "restored_qty": str(ue.quantity)}, outlet_id=ue.outlet_id)
-    res = ok({"usage_event": serialize_model(ue), "compensating_movement": serialize_model(rev_mov)})
+    res = ok({"usage_event": _mask_cost_dict(serialize_model(ue), ctx), "compensating_movement": serialize_model(rev_mov)})
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"usage_rev:{event_id}", idempotency_key, payload, res)
     await db.commit()
     return res
@@ -749,7 +888,8 @@ async def list_ingredients(
     stmt = select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id).order_by(Ingredient.sku.asc())
     if q:
         stmt = stmt.where((Ingredient.sku.ilike(f"%{q}%")) | (Ingredient.name.ilike(f"%{q}%")) | (Ingredient.barcode.ilike(f"%{q}%")))
-    res = await paginate_query(db, stmt, page, page_size)
+    # The low-stock filter depends on balances, so it is applied to every ingredient before paging.
+    res = await paginate_query(db, stmt, 1 if low_stock_only else page, 200 if low_stock_only else page_size)
 
     # Enrich with outlet available stock & reorder alert flag
     oid = ctx.active_outlet_id
@@ -758,7 +898,7 @@ async def list_ingredients(
         loc_stmt = loc_stmt.where(Location.outlet_id == oid)
     locs = (await db.execute(loc_stmt)).scalars().all()
     loc_ids = [l.id for l in locs]
-    today = date.today()
+    today = await _trading_today(db, oid) if oid else compute_trading_date()
     lots = (
         await db.execute(
             select(Lot).where(
@@ -771,7 +911,7 @@ async def list_ingredients(
 
     avail_by_ing: dict[str, Decimal] = {}
     for l in lots:
-        if l.expiry is not None and l.expiry < today:
+        if not _is_usable(l, today):
             continue
         k = str(l.ingredient_id)
         avail_by_ing[k] = avail_by_ing.get(k, Decimal("0")) + Decimal(str(l.current_qty))
@@ -786,9 +926,11 @@ async def list_ingredients(
         if not low_stock_only or item["needs_reorder"]:
             enriched.append(item)
 
-    res["items"] = enriched
-    res["data"] = enriched
-    res["total"] = len(enriched) if low_stock_only else res["total"]
+    if low_stock_only:
+        res = page_response(enriched[(page - 1) * page_size : page * page_size], total=len(enriched), page=page, page_size=page_size)
+    else:
+        res["items"] = enriched
+        res["data"] = enriched
     return res
 
 
@@ -802,6 +944,8 @@ async def create_ingredient(
     dup = (await db.execute(select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id, Ingredient.sku == sku))).scalar_one_or_none()
     if dup:
         raise AppError(409, "DUPLICATE_SKU", f"Ingredient '{sku}' already exists.")
+    if q_qty(payload.get("purchase_pack", 1)) <= Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Purchase pack size must be more than zero.")
     ing = Ingredient(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -830,8 +974,11 @@ async def get_ingredient(
     ing = (await db.execute(select(Ingredient).where(Ingredient.id == ing_id, Ingredient.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not ing:
         raise AppError(404, "NOT_FOUND", "Ingredient not found.")
-    lots = (await db.execute(select(Lot).where(Lot.ingredient_id == ing.id).order_by(Lot.expiry.asc()))).scalars().all()
-    avail = sum((Decimal(str(l.current_qty)) for l in lots if l.state_code == "eligible"), Decimal("0"))
+    here = select(Location.id).where(Location.outlet_id == ctx.active_outlet_id)
+    lots = (await db.execute(select(Lot).where(Lot.ingredient_id == ing.id, Lot.location_id.in_(here)).order_by(Lot.expiry.asc()))).scalars().all()
+    shelf = set((await db.execute(here.where(Location.location_type.in_(["store", "prep"])))).scalars())
+    today = await _trading_today(db, ctx.active_outlet_id) if ctx.active_outlet_id else compute_trading_date()
+    avail = sum((Decimal(str(l.current_qty)) for l in lots if l.location_id in shelf and _is_usable(l, today)), Decimal("0"))
     d = _mask_cost_dict(serialize_model(ing), ctx)
     d["available_qty"] = float(avail)
     d["needs_reorder"] = avail <= Decimal(str(ing.reorder_level))
@@ -850,6 +997,15 @@ async def update_ingredient(
     if not ing:
         raise AppError(404, "NOT_FOUND", "Ingredient not found.")
     check_row_version(ing, payload)
+    if payload.get("base_unit") and payload["base_unit"] != ing.base_unit:
+        used = (
+            (await db.execute(select(Lot.id).where(Lot.ingredient_id == ing.id).limit(1).execution_options(all_outlets=True))).first()
+            or (await db.execute(select(Component.id).where(Component.ingredient_id == ing.id).limit(1))).first()
+        )
+        if used:
+            raise AppError(409, "BASE_UNIT_IN_USE", "Stock and recipes already use this unit; create a new ingredient instead (FR-081).")
+    if payload.get("purchase_pack") is not None and q_qty(payload["purchase_pack"]) <= Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Purchase pack size must be more than zero.")
     for f in ("name", "name_km", "base_unit", "purchase_unit", "barcode", "active"):
         if f in payload and payload[f] is not None:
             setattr(ing, f, payload[f])
@@ -911,7 +1067,9 @@ async def create_location(
     ctx: CurrentUserContext = Depends(require_permission("inv.locations:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    oid = target_outlet_id(ctx, payload)
+    if str(payload.get("location_type") or "store") not in {"store", "prep", "quarantine", "transit"}:
+        raise AppError(422, "INVALID_LOCATION_TYPE", "Location type is store, prep, quarantine or transit (FR-087).")
     lcode = str(payload["location_code"]).strip().upper()
     loc = Location(
         tenant_id=ctx.tenant_id,
@@ -1027,6 +1185,13 @@ async def create_lot(
 ):
     now = datetime.now(timezone.utc)
     qty = q_qty(payload.get("current_qty", payload.get("quantity", 0)))
+    if qty < Decimal("0") or Decimal(str(payload.get("unit_cost") or 0)) < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "Quantity and cost cannot be negative.")
+    location = (await db.execute(select(Location).where(Location.id == uuid.UUID(str(payload["location_id"]))))).scalar_one_or_none()
+    if not location or not location.active or location.outlet_id not in ctx.scope_outlet_ids:
+        raise AppError(404, "LOCATION_NOT_FOUND", "Active stock location not found.")
+    if not (await db.execute(select(Ingredient.id).where(Ingredient.id == uuid.UUID(str(payload["ingredient_id"]))))).first():
+        raise AppError(404, "INGREDIENT_NOT_FOUND", "Ingredient not found.")
     lot = Lot(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -1046,7 +1211,7 @@ async def create_lot(
         db.add(
             Movement(
                 tenant_id=ctx.tenant_id,
-                outlet_id=ctx.active_outlet_id,
+                outlet_id=location.outlet_id,
                 created_by=ctx.user.id,
                 lot_id=lot.id,
                 signed_qty=qty,
@@ -1055,6 +1220,8 @@ async def create_lot(
                 occurred_at=now,
             )
         )
+        await db.flush()
+        await _refresh_average_cost(db, lot.ingredient_id)
     await db.commit()
     return ok(_mask_cost_dict(serialize_model(lot), ctx))
 
@@ -1085,6 +1252,8 @@ async def update_lot(
     if "expiry" in payload:
         lot.expiry = date.fromisoformat(str(payload["expiry"])) if payload["expiry"] else None
     if "state_code" in payload and payload["state_code"]:
+        if str(payload["state_code"]) not in {"eligible", "quarantined"}:
+            raise AppError(422, "INVALID_LOT_STATE", "A lot is eligible or quarantined.")
         lot.state_code = str(payload["state_code"])
     lot.row_version += 1
     await db.commit()
@@ -1110,12 +1279,14 @@ async def receive_into_lot(
     base_qty = q_qty(packs * Decimal(str(ing.purchase_pack))) if packs > 0 else q_qty(payload.get("quantity", 0))
     if base_qty <= Decimal("0"):
         raise AppError(422, "INVALID_QUANTITY", "Receipt quantity must be positive.")
+    if lot.state_code != "eligible":
+        raise AppError(409, "LOT_NOT_ELIGIBLE", "A quarantined lot cannot receive more stock.")
 
     lot.current_qty = q_qty(Decimal(str(lot.current_qty)) + base_qty)
     lot.row_version += 1
     mov = Movement(
         tenant_id=ctx.tenant_id,
-        outlet_id=ctx.active_outlet_id,
+        outlet_id=await _lot_outlet_id(db, lot),
         created_by=ctx.user.id,
         lot_id=lot.id,
         signed_qty=base_qty,
@@ -1205,7 +1376,18 @@ async def reverse_movement(
     already = (await db.execute(select(Movement).where(Movement.reversal_id == orig.id))).scalar_one_or_none()
     if already:
         raise AppError(409, "ALREADY_REVERSED", "Movement was already reversed.")
-    reason = str(payload.get("reason") or "Authorized stock correction")
+    if orig.event_type not in {"receipt", "usage"} or orig.reversal_id is not None:
+        raise AppError(409, "NOT_REVERSIBLE", "Correct this entry through its own document: batch, transfer, waste or count.")
+    used = (
+        await db.execute(select(UsageEvent).where(UsageEvent.movement_id == orig.id))
+    ).scalar_one_or_none()
+    if used and (used.ticket_item_id is not None or used.batch_id is not None):
+        raise AppError(409, "INGREDIENTS_CONSUMED", "Ingredients used in a preparation stay used (FR-070, FR-080).")
+    if (await db.execute(select(GoodsReceipt.id).where(GoodsReceipt.supplier_ref == orig.source_ref, GoodsReceipt.status == "posted"))).first():
+        raise AppError(409, "NOT_REVERSIBLE", "Reverse the goods receipt itself, so the order and accounts stay correct.")
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        raise AppError(422, "REASON_REQUIRED", "Give the reason for the correction (FR-086).")
 
     lot = (await db.execute(select(Lot).where(Lot.id == orig.lot_id).with_for_update())).scalar_one()
     comp_qty = -Decimal(str(orig.signed_qty))
@@ -1266,8 +1448,9 @@ async def create_supplier(
         name=str(payload["name"]),
         contact_phone=str(payload.get("contact_phone") or ""),
         currency=str(payload.get("currency") or "USD"),
-        approved=bool(payload.get("approved", False)),
-        suspended=bool(payload.get("suspended", False)),
+        # New suppliers wait for the approve step (FR-089).
+        approved=False,
+        suspended=False,
     )
     db.add(sup)
     await db.commit()
@@ -1310,7 +1493,7 @@ async def approve_supplier(
     sup_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("pur.suppliers:M")),
+    ctx: CurrentUserContext = Depends(require_permission("pur.suppliers:A")),
     db: AsyncSession = Depends(get_db),
 ):
     cached = await check_idempotency(db, ctx.tenant_id, f"sup_approve:{sup_id}", idempotency_key, payload)
@@ -1371,6 +1554,35 @@ async def list_purchase_orders(
     return await paginate_query(db, stmt, page, page_size)
 
 
+async def _purchase_lines(db: AsyncSession, lines: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Decimal]:
+    """Check the ordered lines and compute the total; one line per ingredient so receipts can be matched (FR-092)."""
+    result: list[dict[str, Any]] = []
+    total = Decimal("0.00")
+    seen: set[str] = set()
+    for line in lines:
+        ingredient_id = str(uuid.UUID(str(line["ingredient_id"])))
+        packs = Decimal(str(line.get("packs_ordered", line.get("quantity", 1))))
+        price = Decimal(str(line.get("unit_price", 0)))
+        if packs <= Decimal("0") or price < Decimal("0"):
+            raise AppError(422, "INVALID_ORDER_LINE", "Packs must be more than zero and the price cannot be negative.")
+        if ingredient_id in seen:
+            raise AppError(422, "DUPLICATE_ORDER_LINE", "Each ingredient can appear once per purchase order.")
+        if not (await db.execute(select(Ingredient.id).where(Ingredient.id == uuid.UUID(ingredient_id)))).first():
+            raise AppError(422, "INGREDIENT_NOT_FOUND", "A line refers to an unknown ingredient.")
+        seen.add(ingredient_id)
+        total += q_money(packs * price)
+        result.append(
+            {
+                "ingredient_id": ingredient_id,
+                "packs_ordered": float(packs),
+                "packs_received": 0.0,
+                "packs_outstanding": float(packs),
+                "unit_price": float(price),
+            }
+        )
+    return result, total
+
+
 @router.post("/purchase-orders", status_code=201)
 async def create_purchase_order(
     payload: dict[str, Any] = Body(...),
@@ -1383,26 +1595,10 @@ async def create_purchase_order(
     if not sup or not sup.approved or sup.suspended:
         raise AppError(409, "SUPPLIER_NOT_APPROVED", "New purchase orders require an active approved supplier (FR-089 / AC-089).")
 
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    oid = target_outlet_id(ctx, payload)
     outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "PO")
-
-    lines = payload.get("ordered_lines") or []
-    normalized_lines = []
-    tot = Decimal("0.00")
-    for l in lines:
-        packs = Decimal(str(l.get("packs_ordered", l.get("quantity", 1))))
-        uprice = Decimal(str(l.get("unit_price", 0)))
-        tot += q_money(packs * uprice)
-        normalized_lines.append(
-            {
-                "ingredient_id": str(l["ingredient_id"]),
-                "packs_ordered": float(packs),
-                "packs_received": float(l.get("packs_received", 0)),
-                "packs_outstanding": float(packs - Decimal(str(l.get("packs_received", 0)))),
-                "unit_price": float(uprice),
-            }
-        )
+    normalized_lines, tot = await _purchase_lines(db, payload.get("ordered_lines") or [])
 
     po = PurchaseOrder(
         tenant_id=ctx.tenant_id,
@@ -1448,7 +1644,7 @@ async def update_purchase_order(
         raise AppError(409, "INVALID_STATE", "Only draft purchase orders can be updated.")
     check_row_version(po, payload)
     if "ordered_lines" in payload and payload["ordered_lines"] is not None:
-        po.ordered_lines = payload["ordered_lines"]
+        po.ordered_lines, po.total_amount = await _purchase_lines(db, payload["ordered_lines"])
     po.row_version += 1
     await db.commit()
     return ok(serialize_model(po))
@@ -1468,6 +1664,8 @@ async def submit_purchase_order(
     po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id, PurchaseOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not po or po.status != "draft":
         raise AppError(409, "INVALID_STATE", "Only draft purchase orders can be submitted.")
+    if not po.ordered_lines:
+        raise AppError(422, "ORDER_LINES_REQUIRED", "Add at least one ingredient to the purchase order.")
     po.status = "submitted"
     po.row_version += 1
     res = ok(serialize_model(po))
@@ -1481,15 +1679,20 @@ async def approve_purchase_order(
     po_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("pur.purchase_orders:M")),
+    ctx: CurrentUserContext = Depends(require_permission("pur.purchase_orders:A")),
     db: AsyncSession = Depends(get_db),
 ):
     cached = await check_idempotency(db, ctx.tenant_id, f"po_approve:{po_id}", idempotency_key, payload)
     if cached is not None:
         return cached
     po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id, PurchaseOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not po or po.status not in {"draft", "submitted"}:
-        raise AppError(409, "INVALID_STATE", "Purchase order cannot be approved from current state.")
+    if not po or po.status != "submitted":
+        raise AppError(409, "INVALID_STATE", "Submit the purchase order before approving it.")
+    if po.created_by == ctx.user.id:
+        raise AppError(409, "SEPARATION_OF_DUTIES", "Someone other than the buyer who wrote the order must approve it (SEC-05).")
+    supplier = (await db.execute(select(Supplier).where(Supplier.id == po.supplier_id))).scalar_one()
+    if not supplier.approved or supplier.suspended:
+        raise AppError(409, "SUPPLIER_NOT_APPROVED", "The supplier is no longer approved (FR-089 / AC-089).")
     po.status = "approved"
     po.approved_by = ctx.user.id
     po.row_version += 1
@@ -1513,6 +1716,8 @@ async def close_purchase_order(
     po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id, PurchaseOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not po:
         raise AppError(404, "NOT_FOUND", "Purchase order not found.")
+    if po.status not in {"approved", "received"}:
+        raise AppError(409, "INVALID_STATE", "Only an approved or received purchase order can be closed.")
     po.status = "closed"
     po.row_version += 1
     res = ok(serialize_model(po))
@@ -1558,6 +1763,21 @@ async def list_goods_receipts(
     return res
 
 
+def _check_accepted_lines(po: PurchaseOrder, lines: list[dict[str, Any]]) -> None:
+    """FR-091, FR-092: only ordered ingredients, and never more packs than are still outstanding."""
+    outstanding = {str(line["ingredient_id"]): Decimal(str(line.get("packs_outstanding", 0))) for line in po.ordered_lines or []}
+    for line in lines:
+        key = str(line["ingredient_id"])
+        packs = Decimal(str(line.get("packs_accepted", line.get("quantity", 0))))
+        if packs < Decimal("0"):
+            raise AppError(422, "INVALID_QUANTITY", "Accepted packs cannot be negative.")
+        if key not in outstanding:
+            raise AppError(409, "NOT_ORDERED", "A delivered ingredient is not on this purchase order (FR-091).")
+        if packs > outstanding[key]:
+            raise AppError(409, "OVER_RECEIPT", f"Only {outstanding[key].normalize():f} packs are still outstanding (FR-092).")
+        outstanding[key] -= packs
+
+
 @router.post("/goods-receipts", status_code=201)
 async def create_goods_receipt(
     payload: dict[str, Any] = Body(...),
@@ -1582,6 +1802,9 @@ async def create_goods_receipt(
     outlet = (await db.execute(select(Outlet).where(Outlet.id == po.outlet_id))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "GRN")
     loc_id = uuid.UUID(str(payload["location_id"])) if payload.get("location_id") else None
+    if loc_id:
+        await _require_stock_location(db, loc_id, po.outlet_id)
+    _check_accepted_lines(po, payload.get("accepted_lines") or [])
 
     grn = GoodsReceipt(
         tenant_id=ctx.tenant_id,
@@ -1629,6 +1852,8 @@ async def update_goods_receipt(
         raise AppError(409, "INVALID_STATE", "Only draft goods receipts can be updated.")
     check_row_version(grn, payload)
     if "accepted_lines" in payload and payload["accepted_lines"] is not None:
+        po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == grn.purchase_id))).scalar_one()
+        _check_accepted_lines(po, payload["accepted_lines"])
         grn.accepted_lines = payload["accepted_lines"]
     grn.row_version += 1
     await db.commit()
@@ -1657,8 +1882,13 @@ async def post_goods_receipt(
         raise AppError(404, "NOT_FOUND", "Goods receipt not found.")
     if grn.status == "posted":
         return ok(serialize_model(grn))
+    if grn.status != "draft":
+        raise AppError(409, "INVALID_STATE", "A reversed goods receipt cannot be posted again.")
 
-    po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == grn.purchase_id))).scalar_one()
+    po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == grn.purchase_id).with_for_update())).scalar_one()
+    _check_accepted_lines(po, grn.accepted_lines or [])
+    if not any(Decimal(str(a.get("packs_accepted", a.get("quantity", 0)))) > 0 for a in grn.accepted_lines or []):
+        raise AppError(422, "NOTHING_ACCEPTED", "Enter the accepted packs before posting.")
     if po.status not in {"approved", "received"}:
         raise AppError(409, "PO_NOT_APPROVED", "Purchase order must be approved before posting receipt (FR-091).")
 
@@ -1682,7 +1912,8 @@ async def post_goods_receipt(
         if packs_acc <= Decimal("0"):
             continue
         po_line = po_lines_by_ing.get(str(ing_id), {})
-        pack_price = Decimal(str(acc.get("unit_price", po_line.get("unit_price", 0))))
+        # Stock is valued at the price that was approved (FR-091)
+        pack_price = Decimal(str(po_line.get("unit_price", 0)))
         base_qty = q_qty(packs_acc * Decimal(str(ing.purchase_pack)))
         line_cost = q_money(packs_acc * pack_price)
         unit_base_cost = (line_cost / base_qty).quantize(Decimal("0.000001"))
@@ -1720,6 +1951,7 @@ async def post_goods_receipt(
         if str(ing_id) in po_lines_by_ing:
             prev_rec = Decimal(str(po_line.get("packs_received", 0))) + packs_acc
             ordered_p = Decimal(str(po_line.get("packs_ordered", prev_rec)))
+            await _refresh_average_cost(db, ing.id)
             po_line["packs_received"] = float(prev_rec)
             po_line["packs_outstanding"] = float(max(Decimal("0"), ordered_p - prev_rec))
             po_lines_by_ing[str(ing_id)] = po_line
@@ -1774,10 +2006,16 @@ async def reverse_goods_receipt(
     grn = (await db.execute(select(GoodsReceipt).where(GoodsReceipt.id == grn_id, GoodsReceipt.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not grn or grn.status != "posted":
         raise AppError(409, "INVALID_STATE", "Only posted goods receipts can be reversed.")
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        raise AppError(422, "REASON_REQUIRED", "Give the reason for reversing this receipt.")
     movs = (await db.execute(select(Movement).where(Movement.tenant_id == ctx.tenant_id, Movement.source_ref == grn.supplier_ref, Movement.event_type == "receipt"))).scalars().all()
     for m in movs:
         lot = (await db.execute(select(Lot).where(Lot.id == m.lot_id).with_for_update())).scalar_one()
-        lot.current_qty = max(Decimal("0"), q_qty(Decimal(str(lot.current_qty)) - Decimal(str(m.signed_qty))))
+        if Decimal(str(lot.current_qty)) < Decimal(str(m.signed_qty)):
+            raise AppError(409, "STOCK_ALREADY_USED", f"Part of lot {lot.lot_code} was already used; correct it with a stock count.")
+        lot.current_qty = q_qty(Decimal(str(lot.current_qty)) - Decimal(str(m.signed_qty)))
+        lot.row_version += 1
         db.add(
             Movement(
                 tenant_id=ctx.tenant_id,
@@ -1790,6 +2028,37 @@ async def reverse_goods_receipt(
                 reversal_id=m.id,
             )
         )
+    po = (await db.execute(select(PurchaseOrder).where(PurchaseOrder.id == grn.purchase_id).with_for_update())).scalar_one()
+    returned = {str(a["ingredient_id"]): Decimal("0") for a in grn.accepted_lines or []}
+    for a in grn.accepted_lines or []:
+        returned[str(a["ingredient_id"])] += Decimal(str(a.get("packs_accepted", a.get("quantity", 0))))
+    new_lines = []
+    for line in po.ordered_lines or []:
+        back = returned.get(str(line["ingredient_id"]), Decimal("0"))
+        received = max(Decimal("0"), Decimal(str(line.get("packs_received", 0))) - back)
+        ordered = Decimal(str(line.get("packs_ordered", 0)))
+        new_lines.append({**line, "packs_received": float(received), "packs_outstanding": float(max(Decimal("0"), ordered - received))})
+    po.ordered_lines = new_lines
+    if po.status == "received":
+        po.status = "approved"
+    po.row_version += 1
+    if Decimal(str(grn.total)) > Decimal("0"):
+        await post_balanced_journal(
+            db=db,
+            tenant_id=ctx.tenant_id,
+            outlet_id=grn.outlet_id,
+            event_ref=f"GRN-REV:{grn.supplier_ref}",
+            currency=po.currency,
+            posting_date=await _trading_today(db, grn.outlet_id),
+            lines=[
+                {"account_code": "201", "debit": q_money(grn.total), "credit": Decimal("0"), "description": f"Reversed receipt {grn.supplier_ref}"},
+                {"account_code": "130", "debit": Decimal("0"), "credit": q_money(grn.total), "description": f"Reversed receipt {grn.supplier_ref}"},
+            ],
+            created_by=ctx.user.id,
+        )
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "GOODS_RECEIPT_REVERSED", str(grn.id), {"reason": reason, "total": str(grn.total)}, outlet_id=grn.outlet_id
+    )
     grn.status = "reversed"
     grn.row_version += 1
     res = ok(serialize_model(grn))
@@ -1823,6 +2092,17 @@ async def list_transfers(
     return await paginate_query(db, stmt, page, page_size)
 
 
+def _transfer_lines(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: dict[str, Decimal] = {}
+    for line in lines:
+        key = str(uuid.UUID(str(line["ingredient_id"])))
+        quantity = q_qty(line["quantity"])
+        if quantity <= Decimal("0"):
+            raise AppError(422, "INVALID_QUANTITY", "Transfer quantities must be more than zero.")
+        result[key] = result.get(key, Decimal("0")) + quantity
+    return [{"ingredient_id": key, "quantity": float(quantity)} for key, quantity in result.items()]
+
+
 @router.post("/transfers", status_code=201)
 async def create_transfer(
     payload: dict[str, Any] = Body(...),
@@ -1834,6 +2114,17 @@ async def create_transfer(
     from_loc = (await db.execute(select(Location).where(Location.id == from_id, Location.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not from_loc:
         raise AppError(404, "LOCATION_NOT_FOUND", "Origin location not found.")
+    to_loc = (
+        await db.execute(select(Location).where(Location.id == to_id, Location.tenant_id == ctx.tenant_id))
+    ).scalar_one_or_none()
+    if not to_loc:
+        raise AppError(404, "LOCATION_NOT_FOUND", "Destination location not found.")
+    if from_loc.id == to_loc.id:
+        raise AppError(422, "SAME_LOCATION", "Origin and destination must be different.")
+    if from_loc.outlet_id not in ctx.scope_outlet_ids:
+        raise AppError(403, "OUTLET_FORBIDDEN", "Outlet outside active staff grants (SEC-02).")
+    if not (from_loc.active and to_loc.active) or "transit" in {from_loc.location_type, to_loc.location_type}:
+        raise AppError(409, "LOCATION_NOT_USABLE", "Choose active locations; the transit location is used automatically.")
     outlet = (await db.execute(select(Outlet).where(Outlet.id == from_loc.outlet_id))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "TRF")
 
@@ -1845,7 +2136,7 @@ async def create_transfer(
         from_id=from_id,
         to_id=to_id,
         dispatched_by=ctx.user.id,
-        lines=payload.get("lines") or [],
+        lines=_transfer_lines(payload.get("lines") or []),
     )
     db.add(tr)
     await db.commit()
@@ -1876,7 +2167,7 @@ async def update_transfer(
         raise AppError(409, "INVALID_STATE", "Only draft transfers can be edited.")
     check_row_version(tr, payload)
     if "lines" in payload and payload["lines"] is not None:
-        tr.lines = payload["lines"]
+        tr.lines = _transfer_lines(payload["lines"])
     tr.row_version += 1
     await db.commit()
     return ok(serialize_model(tr))
@@ -1900,6 +2191,8 @@ async def dispatch_transfer(
     tr = (await db.execute(select(Transfer).where(Transfer.id == tr_id, Transfer.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not tr or tr.status != "draft":
         raise AppError(409, "INVALID_STATE", "Only draft transfers can be dispatched.")
+    if not tr.lines:
+        raise AppError(422, "TRANSFER_LINES_REQUIRED", "Add at least one ingredient to the transfer.")
 
     from_loc = (await db.execute(select(Location).where(Location.id == tr.from_id))).scalar_one()
     transit_loc = (
@@ -1923,22 +2216,12 @@ async def dispatch_transfer(
     for line in tr.lines or []:
         ing_id = uuid.UUID(str(line["ingredient_id"]))
         qty = q_qty(line["quantity"])
-        src_lots = (
-            await db.execute(
-                select(Lot)
-                .where(Lot.location_id == from_loc.id, Lot.ingredient_id == ing_id, Lot.state_code == "eligible", Lot.current_qty > 0)
-                .order_by(Lot.expiry.asc(), Lot.received_at.asc())
-                .with_for_update()
-            )
-        ).scalars().all()
-        rem = qty
-        avg_uc = Decimal("0")
-        for sl in src_lots:
-            if rem <= Decimal("0"):
-                break
-            take = min(Decimal(str(sl.current_qty)), rem)
-            sl.current_qty = q_qty(Decimal(str(sl.current_qty)) - take)
-            avg_uc = Decimal(str(sl.unit_cost))
+        ing = (await db.execute(select(Ingredient).where(Ingredient.id == ing_id))).scalar_one()
+        taken = await _take_first_expiring(db, ing, [from_loc.id], qty, await _trading_today(db, from_loc.outlet_id))
+        avg_uc = (sum((take * Decimal(str(lot.unit_cost)) for lot, take in taken), Decimal("0")) / qty).quantize(Decimal("0.000001"))
+        # The mixed quantity keeps the earliest expiry, so it is used in time at the destination
+        expiry = min((lot.expiry for lot, _ in taken if lot.expiry), default=None)
+        for sl, take in taken:
             db.add(
                 Movement(
                     tenant_id=ctx.tenant_id,
@@ -1951,16 +2234,14 @@ async def dispatch_transfer(
                     occurred_at=now,
                 )
             )
-            rem = q_qty(rem - take)
-        if rem > Decimal("0"):
-            raise AppError(409, "INSUFFICIENT_ORIGIN_STOCK", f"Origin short by {rem} units for transfer {tr.doc_no}.")
 
         t_lot = Lot(
             tenant_id=ctx.tenant_id,
             created_by=ctx.user.id,
             ingredient_id=ing_id,
             location_id=transit_loc.id,
-            lot_code=f"TRN-{tr.doc_no}-{str(ing_id)[:4]}",
+            lot_code=f"TRN-{tr.doc_no}-{ing.sku}"[:64],
+            expiry=expiry,
             received_at=now,
             state_code="eligible",
             unit_cost=avg_uc,
@@ -1981,7 +2262,7 @@ async def dispatch_transfer(
                 occurred_at=now,
             )
         )
-        dispatched_lines.append({**line, "transit_lot_id": str(t_lot.id), "unit_cost": float(avg_uc)})
+        dispatched_lines.append({**line, "transit_lot_id": str(t_lot.id), "unit_cost": float(avg_uc), "expiry": expiry.isoformat() if expiry else None})
 
     tr.lines = dispatched_lines
     tr.transit_location_id = transit_loc.id
@@ -2014,6 +2295,10 @@ async def receive_transfer(
         raise AppError(409, "INVALID_STATE", "Only dispatched or disputed transfers can be received.")
 
     to_loc = (await db.execute(select(Location).where(Location.id == tr.to_id))).scalar_one()
+    if to_loc.outlet_id not in ctx.scope_outlet_ids:
+        raise AppError(403, "OUTLET_FORBIDDEN", "Only staff of the destination outlet can receive this transfer (SEC-02).")
+    if tr.received_lines:
+        return await _settle_transfer_difference(db, ctx, tr, to_loc, payload, idempotency_key)
     rec_input = {str(r["ingredient_id"]): q_qty(r["received_qty"]) for r in (payload.get("received_lines") or [])}
     now = datetime.now(timezone.utc)
     rec_lines_out = []
@@ -2023,6 +2308,9 @@ async def receive_transfer(
         ing_id = uuid.UUID(str(l["ingredient_id"]))
         sent_qty = q_qty(l["quantity"])
         rec_qty = rec_input.get(str(ing_id), sent_qty)
+        if rec_qty < Decimal("0") or rec_qty > sent_qty:
+            raise AppError(422, "INVALID_RECEIVED_QTY", "The received quantity must be between zero and the quantity sent (FR-096).")
+        sku = (await db.execute(select(Ingredient.sku).where(Ingredient.id == ing_id))).scalar_one()
         diff = q_qty(sent_qty - rec_qty)
         if diff != Decimal("0"):
             discrepancies[str(ing_id)] = float(diff)
@@ -2046,12 +2334,16 @@ async def receive_transfer(
                     )
                 )
 
+        rec_lines_out.append({"ingredient_id": str(ing_id), "sent_qty": float(sent_qty), "received_qty": float(rec_qty), "discrepancy": float(diff)})
+        if rec_qty == Decimal("0"):
+            continue
         dest_lot = Lot(
             tenant_id=ctx.tenant_id,
             created_by=ctx.user.id,
             ingredient_id=ing_id,
             location_id=to_loc.id,
-            lot_code=f"RCV-{tr.doc_no}-{str(ing_id)[:4]}",
+            lot_code=f"RCV-{tr.doc_no}-{sku}"[:64],
+            expiry=date.fromisoformat(l["expiry"]) if l.get("expiry") else None,
             received_at=now,
             state_code="eligible",
             unit_cost=Decimal(str(l.get("unit_cost", "0"))),
@@ -2072,18 +2364,93 @@ async def receive_transfer(
                 occurred_at=now,
             )
         )
-        rec_lines_out.append({"ingredient_id": str(ing_id), "sent_qty": float(sent_qty), "received_qty": float(rec_qty), "discrepancy": float(diff)})
 
     tr.received_by = ctx.user.id
     tr.received_lines = rec_lines_out
     tr.discrepancy_summary = discrepancies
-    tr.status = "disputed" if (discrepancies and not bool(payload.get("force_close"))) else "received"
+    tr.status = "disputed" if discrepancies else "received"
     tr.row_version += 1
 
     res = ok(serialize_model(tr))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"tr_receive:{tr_id}", idempotency_key, payload, res)
     await db.commit()
     return res
+
+
+async def _settle_transfer_difference(
+    db: AsyncSession, ctx: CurrentUserContext, tr: Transfer, to_loc: Location, payload: dict[str, Any], idempotency_key: str | None
+) -> dict[str, Any]:
+    """After the investigation the missing quantity leaves transit as a recorded loss, and the transfer is complete."""
+    if not ctx.can("PUR", "approve"):
+        raise AppError(403, "PERMISSION_DENIED", "A supervisor or stock lead closes a disputed transfer.")
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        raise AppError(422, "REASON_REQUIRED", "Describe the outcome of the investigation (FR-096).")
+    loss = Decimal("0")
+    outlet_id = to_loc.outlet_id
+    for line in tr.lines or []:
+        lot = (await db.execute(select(Lot).where(Lot.id == uuid.UUID(str(line["transit_lot_id"]))).with_for_update())).scalar_one()
+        missing = Decimal(str(lot.current_qty))
+        if missing <= Decimal("0"):
+            continue
+        outlet_id = await _lot_outlet_id(db, lot)
+        lot.current_qty = Decimal("0")
+        lot.row_version += 1
+        cost = q_money(missing * Decimal(str(lot.unit_cost)), "0.0001")
+        loss += cost
+        db.add(
+            Movement(
+                tenant_id=ctx.tenant_id, outlet_id=outlet_id, created_by=ctx.user.id, lot_id=lot.id, signed_qty=-missing, source_ref=tr.doc_no, event_type="waste"
+            )
+        )
+        unit = (await db.execute(select(Ingredient.base_unit).where(Ingredient.id == lot.ingredient_id))).scalar_one()
+        db.add(
+            Waste(
+                tenant_id=ctx.tenant_id,
+                outlet_id=outlet_id,
+                created_by=ctx.user.id,
+                lot_id=lot.id,
+                quantity=missing,
+                unit_code=unit,
+                reason_code="TRANSFER_LOSS",
+                already_issued=False,
+                approved_by=ctx.user.id,
+                cost_amount=cost,
+            )
+        )
+    await _post_stock_value(db, ctx, outlet_id, f"TRF-LOSS:{tr.doc_no}", -loss, f"Transfer loss {tr.doc_no}")
+    tr.discrepancy_summary = {**(tr.discrepancy_summary or {}), "resolution": reason}
+    tr.status = "received"
+    tr.row_version += 1
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "TRANSFER_DIFFERENCE_SETTLED", str(tr.id), {"reason": reason, "loss": str(loss)}, outlet_id=outlet_id
+    )
+    res = ok(serialize_model(tr))
+    await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"tr_receive:{tr.id}", idempotency_key, payload, res)
+    await db.commit()
+    return res
+
+
+async def _post_stock_value(db: AsyncSession, ctx: CurrentUserContext, outlet_id: uuid.UUID, event_ref: str, value: Decimal, text: str) -> None:
+    """Loss (negative) or gain (positive) of stock value: waste account against inventory."""
+    amount = q_money(abs(value), "0.0001")
+    if amount == Decimal("0"):
+        return
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == outlet_id))).scalar_one()
+    debit, credit = ("503", "130") if value < 0 else ("130", "503")
+    await post_balanced_journal(
+        db=db,
+        tenant_id=ctx.tenant_id,
+        outlet_id=outlet_id,
+        event_ref=event_ref,
+        currency=outlet.base_currency,
+        posting_date=await _trading_today(db, outlet_id),
+        lines=[
+            {"account_code": debit, "debit": amount, "credit": Decimal("0"), "description": text},
+            {"account_code": credit, "debit": Decimal("0"), "credit": amount, "description": text},
+        ],
+        created_by=ctx.user.id,
+    )
 
 
 @router.post("/transfers/{tr_id}/dispute")
@@ -2169,7 +2536,17 @@ async def record_waste(
     if base_qty <= Decimal("0"):
         raise AppError(422, "INVALID_QUANTITY", "Waste quantity must be positive.")
 
-    already_issued = bool(payload.get("already_issued") or payload.get("ticket_item_id"))
+    outlet_id = await _lot_outlet_id(db, lot)
+    ticket_item_id = uuid.UUID(str(payload["ticket_item_id"])) if payload.get("ticket_item_id") else None
+    already_issued = ticket_item_id is not None or bool(payload.get("already_issued"))
+    if already_issued:
+        # The station already issued these ingredients: the loss is recorded, and stock moves only once (FR-097).
+        used = (
+            await db.execute(select(UsageEvent).where(UsageEvent.lot_id == lot.id, UsageEvent.ticket_item_id == ticket_item_id))
+        ).scalars().all() if ticket_item_id else []
+        issued = sum((Decimal(str(u.quantity)) for u in used), Decimal("0"))
+        if base_qty > issued:
+            raise AppError(409, "NOT_ISSUED", "Name the prepared item whose ingredients were issued from this lot (FR-097).")
     cost_amt = q_money(base_qty * Decimal(str(lot.unit_cost)), "0.0001")
 
     if not already_issued:
@@ -2180,36 +2557,22 @@ async def record_waste(
         db.add(
             Movement(
                 tenant_id=ctx.tenant_id,
-                outlet_id=ctx.active_outlet_id,
+                outlet_id=outlet_id,
                 created_by=ctx.user.id,
                 lot_id=lot.id,
                 signed_qty=-base_qty,
-                source_ref=f"WASTE:{reason}",
+                source_ref=f"WASTE:{reason}"[:64],
                 event_type="waste",
             )
         )
-        if cost_amt > Decimal("0") and ctx.active_outlet_id:
-            outlet = (await db.execute(select(Outlet).where(Outlet.id == ctx.active_outlet_id))).scalar_one()
-            await post_balanced_journal(
-                db=db,
-                tenant_id=ctx.tenant_id,
-                outlet_id=outlet.id,
-                event_ref=f"WASTE:{uuid.uuid4().hex[:10]}",
-                currency=outlet.base_currency,
-                posting_date=compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff),
-                lines=[
-                    {"account_code": "503", "debit": cost_amt, "credit": Decimal("0"), "description": f"Stock spoilage {reason}"},
-                    {"account_code": "130", "debit": Decimal("0"), "credit": cost_amt, "description": f"Inventory write-off {lot.lot_code}"},
-                ],
-                created_by=ctx.user.id,
-            )
+        await _post_stock_value(db, ctx, outlet_id, f"WASTE:{uuid.uuid4().hex[:10]}", -cost_amt, f"Stock spoilage {reason}, lot {lot.lot_code}")
 
     w = Waste(
         tenant_id=ctx.tenant_id,
-        outlet_id=ctx.active_outlet_id,
+        outlet_id=outlet_id,
         created_by=ctx.user.id,
         lot_id=lot.id,
-        ticket_item_id=uuid.UUID(str(payload["ticket_item_id"])) if payload.get("ticket_item_id") else None,
+        ticket_item_id=ticket_item_id,
         quantity=base_qty,
         unit_code=ing.base_unit,
         reason_code=reason,
@@ -2229,7 +2592,7 @@ async def approve_waste(
     waste_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("cnt.waste:M")),
+    ctx: CurrentUserContext = Depends(require_permission("cnt.waste:A")),
     db: AsyncSession = Depends(get_db),
 ):
     cached = await check_idempotency(db, ctx.tenant_id, f"waste_approve:{waste_id}", idempotency_key, payload)
@@ -2238,6 +2601,10 @@ async def approve_waste(
     w = (await db.execute(select(Waste).where(Waste.id == waste_id, Waste.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not w:
         raise AppError(404, "NOT_FOUND", "Waste record not found.")
+    if w.approved_by is not None:
+        raise AppError(409, "INVALID_STATE", "This waste record is already approved.")
+    if w.created_by == ctx.user.id:
+        raise AppError(409, "SEPARATION_OF_DUTIES", "Someone other than the person who recorded the waste must approve it (SEC-05).")
     w.approved_by = ctx.user.id
     w.row_version += 1
     res = ok(_mask_cost_dict(serialize_model(w), ctx))
@@ -2255,6 +2622,12 @@ async def waste_history(
     return await entity_history_response(db, ctx.tenant_id, waste_id)
 
 
+async def _latest_passes(db: AsyncSession, count_id: uuid.UUID) -> dict[uuid.UUID, CountLine]:
+    """The last observation per ingredient; earlier passes stay visible but no longer decide the difference (FR-102)."""
+    rows = (await db.execute(select(CountLine).where(CountLine.count_id == count_id).order_by(CountLine.pass_no.asc()))).scalars().all()
+    return {cl.ingredient_id: cl for cl in rows}
+
+
 async def _compute_location_book_balances_at_cutoff(db: AsyncSession, location_id: uuid.UUID, cutoff_at: datetime) -> dict[str, str]:
     """FR-099 / AC-099 / TS-046: Reconstruct exact location book balance per ingredient using only movements <= cutoff_at."""
     lots = (await db.execute(select(Lot).where(Lot.location_id == location_id))).scalars().all()
@@ -2270,23 +2643,35 @@ async def _compute_location_book_balances_at_cutoff(db: AsyncSession, location_i
         )
     ).scalars().all()
     bal_by_ing: dict[str, Decimal] = {}
-    if movs:
-        for m in movs:
-            ing_k = str(lot_map[m.lot_id].ingredient_id)
-            bal_by_ing[ing_k] = bal_by_ing.get(ing_k, Decimal("0")) + Decimal(str(m.signed_qty))
-    else:
-        for l in lots:
-            if _as_utc(l.received_at) and _as_utc(l.received_at) <= cutoff_at:
-                ing_k = str(l.ingredient_id)
-                bal_by_ing[ing_k] = bal_by_ing.get(ing_k, Decimal("0")) + Decimal(str(l.current_qty))
+    for m in movs:
+        ing_k = str(lot_map[m.lot_id].ingredient_id)
+        bal_by_ing[ing_k] = bal_by_ing.get(ing_k, Decimal("0")) + Decimal(str(m.signed_qty))
     return {k: str(q_qty(v)) for k, v in bal_by_ing.items()}
+
+
+def _hides_expected(c: Count, ctx: CurrentUserContext) -> bool:
+    """A blind counter sees no expected quantity before entering an observation (FR-100)."""
+    return bool(c.blind_mode) and c.status in {"planned", "frozen"} and not _is_count_reviewer(ctx)
+
+
+def _is_count_reviewer(ctx: CurrentUserContext) -> bool:
+    return any(r in {"ADM", "LEAD", "FIN", "AUD"} for r in ctx.role_codes)
+
+
+def _serialize_line_for_user(cl: CountLine, c: Count, ctx: CurrentUserContext) -> dict[str, Any]:
+    d = serialize_model(cl)
+    if _hides_expected(c, ctx):
+        for key in ("expected_qty", "expected_qty_str", "variance_qty", "variance_qty_str"):
+            if key in d:
+                d[key] = None
+    return d
 
 
 def _serialize_count_for_user(c: Count, ctx: CurrentUserContext) -> dict[str, Any]:
     """FR-100 / AC-100: Hide expected snapshot_balances from blind counters before submission!"""
     d = serialize_model(c)
-    is_reviewer = any(r in {"ADM", "LEAD", "FIN", "AUD"} for r in ctx.role_codes)
-    if c.blind_mode and c.status in {"planned", "frozen"} and not is_reviewer:
+    # The book balances cover items not counted yet, so they stay hidden until the review is finished.
+    if c.blind_mode and c.status in {"planned", "frozen", "counted"} and not _is_count_reviewer(ctx):
         d["snapshot_balances"] = {}
     return d
 
@@ -2314,11 +2699,7 @@ async def create_count(
     if not loc:
         raise AppError(404, "LOCATION_NOT_FOUND", "Location not found.")
     outlet = (await db.execute(select(Outlet).where(Outlet.id == loc.outlet_id))).scalar_one()
-    cutoff = (
-        datetime.fromisoformat(str(payload["cutoff_at"]).replace("Z", "+00:00"))
-        if payload.get("cutoff_at")
-        else datetime.now(timezone.utc)
-    )
+    cutoff = datetime.now(timezone.utc)
     snap = await _compute_location_book_balances_at_cutoff(db, loc.id, cutoff)
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "CNT")
 
@@ -2351,15 +2732,7 @@ async def get_count(
         raise AppError(404, "NOT_FOUND", "Count not found.")
     lines = (await db.execute(select(CountLine).where(CountLine.count_id == c.id).order_by(CountLine.pass_no.asc()))).scalars().all()
     d = _serialize_count_for_user(c, ctx)
-    is_reviewer = any(r in {"ADM", "LEAD", "FIN", "AUD"} for r in ctx.role_codes)
-    line_dicts = []
-    for cl in lines:
-        cd = serialize_model(cl)
-        if c.blind_mode and c.status in {"planned", "frozen"} and not is_reviewer:
-            cd["expected_qty"] = None
-            cd["variance_qty"] = None
-        line_dicts.append(cd)
-    d["count_lines"] = line_dicts
+    d["count_lines"] = [_serialize_line_for_user(cl, c, ctx) for cl in lines]
     return ok(d)
 
 
@@ -2392,11 +2765,9 @@ async def freeze_count(
     c = (await db.execute(select(Count).where(Count.id == count_id, Count.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not c:
         raise AppError(404, "NOT_FOUND", "Count not found.")
-    cutoff = (
-        datetime.fromisoformat(str(payload["cutoff_at"]).replace("Z", "+00:00"))
-        if payload.get("cutoff_at")
-        else datetime.now(timezone.utc)
-    )
+    if c.status != "planned":
+        raise AppError(409, "INVALID_STATE", "Only a planned count can be frozen; its book balance never changes afterwards (FR-099).")
+    cutoff = datetime.now(timezone.utc)
     c.cutoff_at = cutoff
     c.snapshot_balances = await _compute_location_book_balances_at_cutoff(db, c.location_id, cutoff)
     c.status = "frozen"
@@ -2419,6 +2790,28 @@ async def close_count(
     c = (await db.execute(select(Count).where(Count.id == count_id, Count.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not c:
         raise AppError(404, "NOT_FOUND", "Count not found.")
+    if c.status not in {"counted", "reviewed"}:
+        raise AppError(409, "INVALID_STATE", "Count the items before closing.")
+    latest = await _latest_passes(db, c.id)
+    if not latest:
+        raise AppError(409, "NOTHING_COUNTED", "Count the items before closing.")
+    open_lines = []
+    for cl in latest.values():
+        if Decimal(str(cl.variance_qty)) == Decimal("0"):
+            continue
+        posted = (await db.execute(select(Adjustment.id).where(Adjustment.line_id == cl.id, Adjustment.status == "posted"))).first()
+        if not posted:
+            open_lines.append(str(cl.id))
+    note = str(payload.get("review_note") or "").strip()
+    if open_lines and not (note and ctx.can("CNT", "approve") and ctx.user.id not in {cl.observer_id for cl in latest.values()}):
+        raise AppError(
+            409, "VARIANCE_REVIEW_REQUIRED", "Post an approved adjustment for each difference, or have a reviewer accept them with a note.",
+            details={"line_ids": open_lines},
+        )
+    if note:
+        await record_audit_event(
+            db, ctx.tenant_id, ctx.user.login_name, "COUNT_DIFFERENCES_ACCEPTED", str(c.id), {"note": note, "lines": open_lines}, outlet_id=c.outlet_id
+        )
     c.status = "closed"
     c.row_version += 1
     res = ok(serialize_model(c))
@@ -2447,7 +2840,8 @@ async def list_count_lines(
     stmt = select(CountLine).where(CountLine.tenant_id == ctx.tenant_id).order_by(CountLine.pass_no.asc(), CountLine.created_at.asc())
     if count_id:
         stmt = stmt.where(CountLine.count_id == count_id)
-    return await paginate_query(db, stmt, page, page_size)
+    counts = {c.id: c for c in (await db.execute(select(Count))).scalars()}
+    return await paginate_query(db, stmt, page, page_size, serializer=lambda r: _serialize_line_for_user(r, counts[r.count_id], ctx))
 
 
 @router.get("/count-lines/{cl_id}")
@@ -2459,7 +2853,8 @@ async def get_count_line(
     cl = (await db.execute(select(CountLine).where(CountLine.id == cl_id, CountLine.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not cl:
         raise AppError(404, "NOT_FOUND", "Count line not found.")
-    return ok(serialize_model(cl))
+    cnt = (await db.execute(select(Count).where(Count.id == cl.count_id))).scalar_one()
+    return ok(_serialize_line_for_user(cl, cnt, ctx))
 
 
 @router.post("/count-lines/record")
@@ -2484,10 +2879,16 @@ async def record_count_line(
     if not cnt or not ing:
         raise AppError(404, "NOT_FOUND", "Count or ingredient not found.")
 
-    snap = cnt.snapshot_balances or await _compute_location_book_balances_at_cutoff(db, cnt.location_id, cnt.cutoff_at)
+    if cnt.status not in {"frozen", "counted"}:
+        raise AppError(409, "INVALID_STATE", "Freeze the count first; a reviewed or closed count takes no more entries (FR-099).")
+    if ing.id in await _latest_passes(db, cnt.id):
+        raise AppError(409, "ALREADY_COUNTED", "This ingredient was counted; use recount to add a second pass (FR-102).")
+    snap = cnt.snapshot_balances or {}
     expected = q_qty(snap.get(str(ing.id), "0"))
     unit_in = str(payload.get("unit_code") or ing.base_unit)
     counted = convert_to_base_unit(payload["counted_qty"], unit_in, ing.base_unit)
+    if counted < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "A counted quantity cannot be negative.")
     variance = q_qty(counted - expected)
 
     cl = CountLine(
@@ -2501,8 +2902,10 @@ async def record_count_line(
         pass_no=1,
         observer_id=ctx.user.id,
     )
-    if cnt.status in {"planned", "frozen"}:
+    if cnt.status == "frozen":
         cnt.status = "counted"
+        cnt.counted_by = ctx.user.id
+        cnt.row_version += 1
     db.add(cl)
     await db.flush()
     res = ok(serialize_model(cl))
@@ -2522,6 +2925,17 @@ async def recount_line(
     orig = (await db.execute(select(CountLine).where(CountLine.id == cl_id, CountLine.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not orig:
         raise AppError(404, "NOT_FOUND", "Original count line not found.")
+    cnt = (await db.execute(select(Count).where(Count.id == orig.count_id))).scalar_one()
+    if cnt.status != "counted":
+        raise AppError(409, "INVALID_STATE", "Only a count that is waiting for review can be recounted.")
+    if (
+        await db.execute(
+            select(Adjustment.id)
+            .join(CountLine, CountLine.id == Adjustment.line_id)
+            .where(CountLine.count_id == orig.count_id, CountLine.ingredient_id == orig.ingredient_id, Adjustment.status.in_(["approved", "posted"]))
+        )
+    ).first():
+        raise AppError(409, "VARIANCE_ALREADY_ADJUSTED", "The difference was already approved for correction.")
     ing = (await db.execute(select(Ingredient).where(Ingredient.id == orig.ingredient_id))).scalar_one()
     max_p = (
         await db.execute(
@@ -2531,6 +2945,8 @@ async def recount_line(
         )
     ).scalar_one()
     counted = convert_to_base_unit(payload["counted_qty"], str(payload.get("unit_code") or ing.base_unit), ing.base_unit)
+    if counted < Decimal("0"):
+        raise AppError(422, "INVALID_QUANTITY", "A counted quantity cannot be negative.")
     variance = q_qty(counted - Decimal(str(orig.expected_qty)))
     pass2 = CountLine(
         tenant_id=ctx.tenant_id,
@@ -2583,7 +2999,16 @@ async def create_adjustment(
     outlet = (await db.execute(select(Outlet).where(Outlet.id == cnt.outlet_id))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "ADJ")
 
-    delta = q_qty(payload.get("delta", cl.variance_qty))
+    if (await _latest_passes(db, cnt.id))[cl.ingredient_id].id != cl.id:
+        raise AppError(409, "SUPERSEDED_BY_RECOUNT", "A later recount replaced this observation; request the correction from that one (FR-102).")
+    if cnt.status == "closed":
+        raise AppError(409, "INVALID_STATE", "The count is closed.")
+    # The correction is always the measured difference (FR-101, FR-104)
+    delta = q_qty(cl.variance_qty)
+    if delta == Decimal("0"):
+        raise AppError(422, "NO_VARIANCE", "This ingredient has no difference to correct.")
+    if (await db.execute(select(Adjustment.id).where(Adjustment.line_id == cl.id))).first():
+        raise AppError(409, "ADJUSTMENT_EXISTS", "A correction for this difference already exists (FR-104).")
     adj = Adjustment(
         tenant_id=ctx.tenant_id,
         outlet_id=cnt.outlet_id,
@@ -2635,7 +3060,7 @@ async def approve_adjustment(
     adj_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("cnt.adjustments:M")),
+    ctx: CurrentUserContext = Depends(require_permission("cnt.adjustments:A")),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -2681,7 +3106,9 @@ async def post_adjustment(
     cached = await check_idempotency(db, ctx.tenant_id, f"adj_post:{adj_id}", idempotency_key, payload)
     if cached is not None:
         return cached
-    adj = (await db.execute(select(Adjustment).where(Adjustment.id == adj_id, Adjustment.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    adj = (
+        await db.execute(select(Adjustment).where(Adjustment.id == adj_id, Adjustment.tenant_id == ctx.tenant_id).with_for_update())
+    ).scalar_one_or_none()
     if not adj:
         raise AppError(404, "NOT_FOUND", "Adjustment not found.")
     if adj.status == "posted":
@@ -2701,68 +3128,69 @@ async def post_adjustment(
     cl = (await db.execute(select(CountLine).where(CountLine.id == adj.line_id))).scalar_one()
     cnt = (await db.execute(select(Count).where(Count.id == cl.count_id))).scalar_one()
 
-    lot = (
-        await db.execute(
-            select(Lot)
-            .where(Lot.location_id == cnt.location_id, Lot.ingredient_id == cl.ingredient_id, Lot.state_code == "eligible")
-            .order_by(Lot.expiry.asc(), Lot.received_at.asc())
-            .with_for_update()
-        )
-    ).scalars().first()
-    if not lot:
-        lot = Lot(
-            tenant_id=ctx.tenant_id,
-            created_by=ctx.user.id,
-            ingredient_id=cl.ingredient_id,
-            location_id=cnt.location_id,
-            lot_code=f"ADJ-{adj.doc_no}",
-            state_code="eligible",
-            unit_cost=Decimal("0"),
-            current_qty=Decimal("0"),
-        )
-        db.add(lot)
-        await db.flush()
-
     delta = Decimal(str(adj.delta))
-    lot.current_qty = max(Decimal("0"), q_qty(Decimal(str(lot.current_qty)) + delta))
-    lot.row_version += 1
+    lots = (
+        await db.execute(select(Lot).where(Lot.location_id == cnt.location_id, Lot.ingredient_id == cl.ingredient_id).with_for_update())
+    ).scalars().all()
+    # First-expiring lots first: missing stock is most likely gone from the lot in use.
+    lots = sorted(lots, key=lambda x: (x.state_code != "eligible", x.expiry or date.max, str(x.received_at), str(x.id)))
+    ing = (await db.execute(select(Ingredient).where(Ingredient.id == cl.ingredient_id))).scalar_one()
+    changes: list[tuple[Lot, Decimal]] = []
+    if delta > Decimal("0"):
+        if not lots:
+            new_lot = Lot(
+                tenant_id=ctx.tenant_id,
+                created_by=ctx.user.id,
+                ingredient_id=cl.ingredient_id,
+                location_id=cnt.location_id,
+                lot_code=f"ADJ-{adj.doc_no}",
+                state_code="eligible",
+                unit_cost=ing.average_cost,
+                current_qty=Decimal("0"),
+            )
+            db.add(new_lot)
+            await db.flush()
+            lots = [new_lot]
+        changes.append((lots[0], delta))
+    else:
+        missing = -delta
+        for lot in lots:
+            take = min(Decimal(str(lot.current_qty)), missing)
+            if take > Decimal("0"):
+                changes.append((lot, -take))
+                missing -= take
+        if missing > Decimal("0"):
+            raise AppError(409, "NEGATIVE_STOCK_BLOCKED", "Less stock is left than this correction removes; count again.")
 
-    mov = Movement(
-        tenant_id=ctx.tenant_id,
-        outlet_id=cnt.outlet_id,
-        created_by=ctx.user.id,
-        lot_id=lot.id,
-        signed_qty=delta,
-        source_ref=adj.doc_no,
-        event_type="adjustment",
-    )
-    db.add(mov)
-    await db.flush()
-
-    adj.movement_ref = str(mov.id)
+    value = Decimal("0")
+    for lot, change in changes:
+        lot.current_qty = q_qty(Decimal(str(lot.current_qty)) + change)
+        lot.row_version += 1
+        value += change * Decimal(str(lot.unit_cost))
+        mov = Movement(
+            tenant_id=ctx.tenant_id,
+            outlet_id=cnt.outlet_id,
+            created_by=ctx.user.id,
+            lot_id=lot.id,
+            signed_qty=change,
+            source_ref=adj.doc_no,
+            event_type="adjustment",
+        )
+        db.add(mov)
+        await db.flush()
+        adj.movement_ref = adj.movement_ref or str(mov.id)
     adj.status = "posted"
     adj.row_version += 1
-    cnt.status = "reviewed"
-
-    loss_cost = q_money(abs(delta) * Decimal(str(lot.unit_cost)), "0.0001")
-    if loss_cost > Decimal("0") and cnt.outlet_id:
-        outlet = (await db.execute(select(Outlet).where(Outlet.id == cnt.outlet_id))).scalar_one()
-        bdate = compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff)
-        j_lines = (
-            [
-                {"account_code": "503", "debit": loss_cost, "credit": Decimal("0"), "description": f"Count loss {adj.doc_no}"},
-                {"account_code": "130", "debit": Decimal("0"), "credit": loss_cost, "description": f"Inventory shrinkage {adj.doc_no}"},
-            ]
-            if delta < Decimal("0")
-            else [
-                {"account_code": "130", "debit": loss_cost, "credit": Decimal("0"), "description": f"Count gain {adj.doc_no}"},
-                {"account_code": "503", "debit": Decimal("0"), "credit": loss_cost, "description": f"Waste recovery {adj.doc_no}"},
-            ]
-        )
-        await post_balanced_journal(db, ctx.tenant_id, outlet.id, f"ADJ:{adj.doc_no}", outlet.base_currency, bdate, j_lines, ctx.user.id)
+    await db.flush()
+    latest = [x for x in (await _latest_passes(db, cnt.id)).values() if Decimal(str(x.variance_qty)) != Decimal("0")]
+    done = set((await db.execute(select(Adjustment.line_id).where(Adjustment.line_id.in_([x.id for x in latest]), Adjustment.status == "posted"))).scalars())
+    if all(x.id in done for x in latest):
+        cnt.status = "reviewed"
+        cnt.row_version += 1
+    await _post_stock_value(db, ctx, cnt.outlet_id, f"ADJ:{adj.doc_no}", value, f"Count difference {adj.doc_no}")
 
     d = serialize_model(adj)
-    d["lot_balance"] = float(lot.current_qty)
+    d["lot_balance"] = float(sum((Decimal(str(x.current_qty)) for x in lots), Decimal("0")))
     res = ok(d)
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"adj_post:{adj_id}", idempotency_key, payload, res)
     await db.commit()

@@ -16,7 +16,7 @@ import {
   Th,
   statusToTone,
 } from "@/components/ui";
-import { apiFetch, downloadFile, formatDualCurrency, formatUSD } from "@/lib/api";
+import { apiFetch, confirmTestPayment, downloadFile, formatDualCurrency, formatUSD } from "@/lib/api";
 
 export default function SplitAndSettleWorkspacePage() {
   const { user, activeOutlet, tenant, tr, trStatus } = useAuth();
@@ -24,7 +24,12 @@ export default function SplitAndSettleWorkspacePage() {
 
   const [checks, setChecks] = useState<any[]>([]);
   const [selectedCheck, setSelectedCheck] = useState<any | null>(null);
+  const [splitMethod, setSplitMethod] = useState("equal");
   const [splitParts, setSplitParts] = useState("3");
+  const [shareAmounts, setShareAmounts] = useState<string[]>([]);
+  const [shareItems, setShareItems] = useState<Record<string, string>[]>([]);
+  const [itemNames, setItemNames] = useState<Record<string, string>>({});
+  const [dineIn, setDineIn] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
   const [payMethod, setPayMethod] = useState("cash");
   const [payCurrency, setPayCurrency] = useState("USD");
@@ -42,23 +47,53 @@ export default function SplitAndSettleWorkspacePage() {
 
   const inspectCheck = async (id: string) => {
     const res = await apiFetch(`/checks/${id}`);
+    const order = res?.data?.order_id ? await apiFetch(`/orders/${res.data.order_id}`).catch(() => null) : null;
+    setItemNames(Object.fromEntries((order?.data?.lines || []).map((l: any) => [l.id, l.item_label])));
+    setDineIn(Boolean(order?.data?.session_id));
+    chooseSplit("equal", "3");
     setSelectedCheck(res?.data || null);
   };
 
-  const handleEqualSplit = async () => {
+  // The last share always takes whatever the others leave, so nothing is missed or counted twice.
+  const chooseSplit = (method: string, parts = splitParts) => {
+    const count = Math.max(2, Number(parts) || 2);
+    setSplitMethod(method);
+    setSplitParts(String(count));
+    setShareAmounts(Array(count - 1).fill(""));
+    setShareItems(Array.from({ length: count - 1 }, () => ({})));
+  };
+
+  const amountLeft = Math.round((Number(selectedCheck?.total || 0) - shareAmounts.reduce((sum, a) => sum + (Number(a) || 0), 0)) * 100) / 100;
+  const quantityLeft = (line: any) => Number(line.quantity) - shareItems.reduce((sum, share) => sum + (Number(share[line.line_id]) || 0), 0);
+  const splitReady =
+    splitMethod === "by_amount"
+      ? amountLeft > 0 && shareAmounts.every((a) => Number(a) > 0)
+      : splitMethod === "by_item"
+        ? (selectedCheck?.check_lines || []).every((l: any) => quantityLeft(l) >= 0) &&
+          shareItems.every((share) => Object.values(share).some((q) => Number(q) > 0))
+        : true;
+
+  const handleSplit = async () => {
     if (!selectedCheck) return;
     setBanner(null);
+    const body: Record<string, any> = { split_method: splitMethod };
+    if (splitMethod === "equal") body.parts = Number(splitParts);
+    if (splitMethod === "by_amount") body.amounts = [...shareAmounts, amountLeft.toFixed(2)];
+    if (splitMethod === "by_item") {
+      body.groups = shareItems.map((share) =>
+        Object.entries(share)
+          .filter(([, q]) => Number(q) > 0)
+          .map(([line_id, quantity]) => ({ line_id, quantity }))
+      );
+    }
     try {
-      const res = await apiFetch(`/checks/${selectedCheck.id}/split`, {
-        method: "POST",
-        body: JSON.stringify({ split_method: "equal", parts: Number(splitParts) || 2 }),
-      });
+      const res = await apiFetch(`/checks/${selectedCheck.id}/split`, { method: "POST", body: JSON.stringify(body) });
       const shares = (res?.data?.children || []).map((c: any) => formatUSD(c.total)).join(", ");
-      setBanner({ tone: "success", text: `Bill split into ${res?.data?.children?.length || splitParts} checks: ${shares}` });
+      setBanner({ tone: "success", text: `${tr("Bill split into")}: ${shares}` });
       await loadChecks();
       await inspectCheck(selectedCheck.id);
     } catch (err: any) {
-      setBanner({ tone: "danger", text: err?.message || "Split failed" });
+      setBanner({ tone: "danger", text: err?.message || tr("Split failed") });
     }
   };
 
@@ -68,6 +103,7 @@ export default function SplitAndSettleWorkspacePage() {
     setBanner(null);
     try {
       const amt = Number(payAmount);
+      let confirmed = true;
       if (payMethod === "cash") {
         await apiFetch("/tenders", {
           method: "POST",
@@ -80,24 +116,23 @@ export default function SplitAndSettleWorkspacePage() {
           }),
         });
       } else {
-        const ref = `KHQR-BIL-${Date.now()}`;
-        await apiFetch("/tenders", {
+        const tender = await apiFetch("/tenders", {
           method: "POST",
           body: JSON.stringify({
             check_id: selectedCheck.id,
             method: "qr",
             currency: payCurrency,
             received: amt,
-            provider_ref: ref,
           }),
         });
-        await apiFetch("/payment-events/ingest", {
-          method: "POST",
-          body: JSON.stringify({ provider_ref: ref, event_key: `ev:${ref}`, amount: amt, currency: payCurrency }),
-        });
+        confirmed = await confirmTestPayment(tender.data.id);
       }
       setPayOpen(false);
-      setBanner({ tone: "success", text: "Tender applied and check updated." });
+      setBanner(
+        confirmed
+          ? { tone: "success", text: tr("Tender applied and check updated.") }
+          : { tone: "info", text: tr("QR payment requested. The check is settled when the provider confirms, or when a supervisor verifies the reference.") }
+      );
       await loadChecks();
       await inspectCheck(selectedCheck.id);
     } catch (err: any) {
@@ -209,27 +244,91 @@ export default function SplitAndSettleWorkspacePage() {
 
               {selectedCheck.status === "open" && Number(selectedCheck.paid_total) === 0 ? (
                 <div className="rounded-xl border border-border p-3.5 space-y-3">
-                  <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
-                    {tr("Split Bill Equally")}
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <div className="w-32">
+                  <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">{tr("Split Bill")}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="min-w-[11rem] flex-1">
                       <Select
-                        value={splitParts}
-                        onChange={setSplitParts}
+                        value={splitMethod}
+                        onChange={(v) => chooseSplit(v)}
                         options={[
-                          { value: "2", label: "2 Guests" },
-                          { value: "3", label: "3 Guests" },
-                          { value: "4", label: "4 Guests" },
-                          { value: "5", label: "5 Guests" },
+                          { value: "equal", label: tr("Equal shares") },
+                          { value: "by_item", label: tr("By item") },
+                          { value: "by_amount", label: tr("By amount") },
+                          ...(dineIn ? [{ value: "by_seat", label: tr("By guest seat") }] : []),
                         ]}
                       />
                     </div>
-                    <Button variant="secondary" size="sm" onClick={handleEqualSplit}>
-                      <SplitIcon className="h-4 w-4" />
-                      {tr("Commit Split")}
-                    </Button>
+                    {splitMethod !== "by_seat" ? (
+                      <div className="w-32">
+                        <Select
+                          value={splitParts}
+                          onChange={(v) => chooseSplit(splitMethod, v)}
+                          options={["2", "3", "4", "5"].map((n) => ({ value: n, label: `${n} ${tr("Guests")}` }))}
+                        />
+                      </div>
+                    ) : null}
                   </div>
+
+                  {splitMethod === "by_amount" ? (
+                    <div className="space-y-2">
+                      {shareAmounts.map((amount, i) => (
+                        <label key={i} className="flex items-center justify-between gap-3 text-sm">
+                          <span className="khmer-safe">{`${tr("Share")} ${i + 1} (USD)`}</span>
+                          <Input
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            className="!w-32"
+                            value={amount}
+                            onChange={(e) => setShareAmounts((prev) => prev.map((a, k) => (k === i ? e.target.value : a)))}
+                          />
+                        </label>
+                      ))}
+                      <p className={`flex justify-between text-sm font-semibold ${amountLeft > 0 ? "" : "text-destructive"}`}>
+                        <span className="khmer-safe">{`${tr("Share")} ${splitParts} · ${tr("the rest")}`}</span>
+                        <span className="tabular-nums">{formatUSD(amountLeft)}</span>
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {splitMethod === "by_item" ? (
+                    <div className="space-y-3">
+                      {(selectedCheck.check_lines || []).map((line: any) => (
+                        <div key={line.id} className="space-y-1.5 border-t border-border pt-2 text-sm">
+                          <p className="flex justify-between gap-2 font-medium">
+                            <span>{`${Number(line.quantity)}× ${itemNames[line.line_id] || line.line_id.slice(0, 8)}`}</span>
+                            <span className="tabular-nums">{formatUSD(line.net)}</span>
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                            {shareItems.map((share, i) => (
+                              <label key={i} className="flex items-center gap-1.5">
+                                <span className="khmer-safe">{`${tr("Share")} ${i + 1}`}</span>
+                                <Input
+                                  type="number"
+                                  min="0"
+                                  max={Number(line.quantity)}
+                                  step="1"
+                                  className="!w-16"
+                                  value={share[line.line_id] || ""}
+                                  onChange={(e) =>
+                                    setShareItems((prev) => prev.map((s, k) => (k === i ? { ...s, [line.line_id]: e.target.value } : s)))
+                                  }
+                                />
+                              </label>
+                            ))}
+                            <span className={`khmer-safe ${quantityLeft(line) < 0 ? "font-semibold text-destructive" : ""}`}>
+                              {`${tr("Share")} ${splitParts} · ${tr("the rest")}: ${quantityLeft(line)}`}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+
+                  <Button variant="secondary" size="sm" onClick={handleSplit} disabled={!splitReady}>
+                    <SplitIcon className="h-4 w-4" />
+                    {tr("Commit Split")}
+                  </Button>
                 </div>
               ) : null}
 
@@ -293,7 +392,7 @@ export default function SplitAndSettleWorkspacePage() {
                 onChange={setPayMethod}
                 options={[
                   { value: "cash", label: "Cash" },
-                  { value: "qr", label: "Verified KHQR" },
+                  { value: "qr", label: "KHQR" },
                 ]}
               />
             </div>

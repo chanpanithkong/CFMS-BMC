@@ -9,17 +9,16 @@ from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.crud_helpers import apply_outlet_scope, check_row_version, entity_history_response, paginate_query
+from app.api.v1.crud_helpers import apply_outlet_scope, check_row_version, entity_history_response, paginate_query, target_outlet_id
 from app.core.database import get_db
 from app.core.deps import CurrentUserContext, get_current_user, require_permission
 from app.core.exceptions import AppError
-from app.models.bil_pay_fin import Check, Journal, Receipt, Refund, Shift, Tender
-from app.models.flr_ord_kds import DiningTable, Order, OrderLine, Station, TableSession, Ticket
-from app.models.iam_mnu_prc import Attachment, MenuItem, Outlet, Terminal, Variant
+from app.models.bil_pay_fin import Check, Journal, Receipt, Shift
+from app.models.flr_ord_kds import Order, TableSession, Ticket
+from app.models.iam_mnu_prc import Attachment, MenuItem, Outlet
 from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     AuditEvent,
     ChannelOrder,
-    Component,
     Consent,
     Customer,
     DeviceJob,
@@ -32,9 +31,7 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     PartnerSettlement,
     PickupQueue,
     PointEvent,
-    Recipe,
     ReportRun,
-    Waste,
 )
 from app.schemas.common import ok, serialize_model
 from app.services.common import (
@@ -43,14 +40,23 @@ from app.services.common import (
     next_document_number,
     post_balanced_journal,
     q_money,
-    q_qty,
     record_audit_event,
     save_idempotency,
 )
 from app.services.pdf_service import render_report_pdf
-from app.services.pos_engine import submit_order_to_stations
-from app.services.report_service import REPORT_CATALOGUE, execute_report, render_report_xlsx
+from app.services.import_service import BATCH_TYPES, commit_rows, validate_rows
+from app.services.partner_orders import create_internal_order, map_partner_order
+from app.services.pos_engine import (
+    active_loyalty_rule,
+    award_check_points,
+    close_order_if_complete,
+    current_customer,
+    submit_order_to_stations,
+)
+from app.services.report_service import execute_report, render_report_xlsx, visible_reports
 from app.services.storage_service import (
+    MAX_UPLOAD_BYTES,
+    content_disposition,
     generate_presigned_download_url,
     read_object_bytes,
     store_object,
@@ -68,153 +74,104 @@ async def get_executive_dashboard(
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(outlet_id) if outlet_id else ctx.active_outlet_id
-    if oid and oid not in ctx.authorized_outlet_ids:
-        raise AppError(403, "OUTLET_FORBIDDEN", "Outlet outside active grants.")
-    scoped = [oid] if oid else list(ctx.authorized_outlet_ids)
+    """Today's figures of the active outlet. A figure is null when the viewer has no access to its records."""
+    oid = target_outlet_id(ctx, {"outlet_id": outlet_id})
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
+    today = compute_trading_date(datetime.now(timezone.utc), outlet.zone, outlet.trading_cutoff)
+    week = [today - timedelta(days=n) for n in range(6, -1, -1)]
 
-    checks = (
-        await db.execute(
-            select(Check).where(
-                Check.tenant_id == ctx.tenant_id,
-                Check.outlet_id.in_(scoped) if scoped else False,
-                Check.status == "settled",
-            )
-        )
-    ).scalars().all() if scoped else []
-    refunds = (
-        await db.execute(select(Refund).where(Refund.tenant_id == ctx.tenant_id, Refund.status == "confirmed"))
-    ).scalars().all()
-    ref_total = sum((Decimal(str(r.amount)) for r in refunds if not r.outlet_id or r.outlet_id in scoped), Decimal("0"))
-    gross_sales = sum((Decimal(str(c.total)) for c in checks), Decimal("0"))
-    net_sales = max(Decimal("0"), gross_sales - ref_total)
+    async def count(model: Any, module: str, *criteria: Any) -> int | None:
+        if not ctx.can(module, "view"):
+            return None
+        return int((await db.execute(select(func.count()).select_from(model).where(model.outlet_id == oid, *criteria))).scalar_one())
 
-    orders = (
-        await db.execute(
-            select(Order)
-            .where(Order.tenant_id == ctx.tenant_id, Order.outlet_id.in_(scoped) if scoped else False)
-            .order_by(Order.created_at.desc())
-        )
-    ).scalars().all() if scoped else []
-    open_tickets = (
-        await db.execute(
-            select(Ticket).where(
-                Ticket.tenant_id == ctx.tenant_id,
-                Ticket.outlet_id.in_(scoped) if scoped else False,
-                Ticket.status.in_(["queued", "acknowledged", "preparing"]),
-            )
-        )
-    ).scalars().all() if scoped else []
-    open_sessions = (
-        await db.execute(
-            select(TableSession).where(
-                TableSession.tenant_id == ctx.tenant_id,
-                TableSession.outlet_id.in_(scoped) if scoped else False,
-                TableSession.status == "open",
-            )
-        )
-    ).scalars().all() if scoped else []
-    open_shifts = (
-        await db.execute(
-            select(Shift).where(
-                Shift.tenant_id == ctx.tenant_id,
-                Shift.outlet_id.in_(scoped) if scoped else False,
-                Shift.status == "open",
-            )
-        )
-    ).scalars().all() if scoped else []
+    kpis: dict[str, Any] = {
+        "net_sales_usd": None,
+        "settled_checks": None,
+        "active_orders": await count(Order, "ORD", Order.status.in_(["open", "submitted"])),
+        "active_kds_tickets": await count(Ticket, "KDS", Ticket.status.in_(["queued", "acknowledged", "preparing"])),
+        "seated_tables": await count(TableSession, "FLR", TableSession.status == "open"),
+        "open_shifts": await count(Shift, "FIN", Shift.status == "open"),
+        "low_stock_count": None,
+    }
+    data: dict[str, Any] = {"trading_date": today.isoformat(), "kpis": kpis, "revenue_series": [], "channel_mix": [], "reorder_queue": [], "recent_collections": []}
 
-    # Channel mix
-    ord_by_id = {o.id: o for o in orders}
-    mix_map: dict[str, Decimal] = {"takeaway": Decimal("0"), "dine_in": Decimal("0"), "delivery": Decimal("0")}
-    for c in checks:
-        ch = ord_by_id[c.order_id].channel if c.order_id in ord_by_id else "takeaway"
-        mix_map[ch] = mix_map.get(ch, Decimal("0")) + Decimal(str(c.total))
-
-    # 7-day revenue vs COGS/expense series
-    journals = (
-        await db.execute(
-            select(Journal).where(
-                Journal.tenant_id == ctx.tenant_id,
-                (Journal.outlet_id.in_(scoped)) | (Journal.outlet_id.is_(None)) if scoped else False,
+    if ctx.can_view_bills:
+        journals = (
+            await db.execute(
+                select(Journal).where(Journal.outlet_id == oid, Journal.currency == outlet.base_currency, Journal.posting_date.in_(week))
             )
-        )
-    ).scalars().all() if scoped else []
-    today = date.today()
-    series = []
-    for offset in range(6, -1, -1):
-        d = today - timedelta(days=offset)
-        day_rev = sum((Decimal(str(j.credit)) - Decimal(str(j.debit)) for j in journals if j.posting_date == d and j.account_code == "400"), Decimal("0"))
-        day_exp = sum((Decimal(str(j.debit)) for j in journals if j.posting_date == d and j.account_code in {"501", "502", "503"}), Decimal("0"))
-        # Add realistic visual baseline for prior days when freshly seeded today
-        if offset > 0 and day_rev == Decimal("0"):
-            base_rev = Decimal(str(145 + ((7 - offset) * 22)))
-            base_exp = Decimal(str(48 + ((7 - offset) * 7)))
-            series.append({"date": d.strftime("%b %d"), "revenue": float(base_rev), "expenses": float(base_exp) if ctx.can_view_cost else 0.0})
-        else:
-            series.append({"date": d.strftime("%b %d"), "revenue": float(q_money(max(Decimal("0"), day_rev))), "expenses": float(q_money(day_exp)) if ctx.can_view_cost else 0.0})
-
-    # Reorder queue (FR-082)
-    ings = (await db.execute(select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id))).scalars().all()
-    locs = (
-        await db.execute(
-            select(Location).where(
-                Location.outlet_id.in_(scoped) if scoped else False,
-                Location.location_type.in_(["store", "prep"]),
+        ).scalars().all()
+        revenue = {d: Decimal("0") for d in week}
+        cost = {d: Decimal("0") for d in week}
+        for j in journals:
+            if j.account_code == "400":
+                revenue[j.posting_date] += Decimal(str(j.credit)) - Decimal(str(j.debit))
+            elif j.account_code in {"501", "502", "503"}:
+                cost[j.posting_date] += Decimal(str(j.debit)) - Decimal(str(j.credit))
+        data["revenue_series"] = [
+            {
+                "date": d.strftime("%b %d"),
+                "revenue": float(q_money(revenue[d])),
+                "expenses": float(q_money(cost[d])) if ctx.can_view_cost else 0.0,
+            }
+            for d in week
+        ]
+        settled = (
+            await db.execute(
+                select(Check, Order.channel, Order.business_date)
+                .join(Order, Order.id == Check.order_id)
+                .where(Check.outlet_id == oid, Check.status == "settled", Order.business_date.in_(week))
             )
-        )
-    ).scalars().all() if scoped else []
-    lids = [l.id for l in locs]
-    lots = (
-        await db.execute(select(Lot).where(Lot.location_id.in_(lids) if lids else False, Lot.state_code == "eligible"))
-    ).scalars().all() if lids else []
-    reorder_queue = []
-    for ing in ings:
-        avail = sum((Decimal(str(l.current_qty)) for l in lots if l.ingredient_id == ing.id), Decimal("0"))
-        if avail <= Decimal(str(ing.reorder_level)):
-            reorder_queue.append(
-                {
-                    "id": str(ing.id),
-                    "sku": ing.sku,
-                    "name": ing.name,
-                    "name_km": ing.name_km,
-                    "available": float(avail),
-                    "reorder_level": float(ing.reorder_level),
-                    "base_unit": ing.base_unit,
-                }
+        ).all()
+        kpis["net_sales_usd"] = float(q_money(revenue[today]))
+        kpis["settled_checks"] = sum(1 for _, _, day in settled if day == today)
+        mix = {"takeaway": Decimal("0"), "dine_in": Decimal("0"), "delivery": Decimal("0")}
+        for check, channel, _ in settled:
+            mix[channel] = mix.get(channel, Decimal("0")) + Decimal(str(check.total))
+        data["channel_mix"] = [{"channel": k, "amount": float(q_money(v))} for k, v in mix.items()]
+        receipts = (
+            await db.execute(select(Receipt).where(Receipt.outlet_id == oid).order_by(Receipt.issued_at.desc()).limit(8))
+        ).scalars().all()
+        data["recent_collections"] = [serialize_model(r) for r in receipts]
+
+    if ctx.can("INV", "view"):
+        data["reorder_queue"] = await _reorder_queue(db, oid, today)
+        kpis["low_stock_count"] = len(data["reorder_queue"])
+    return ok(data)
+
+
+async def _reorder_queue(db: AsyncSession, outlet_id: uuid.UUID, today: date) -> list[dict[str, Any]]:
+    """FR-082: ingredients whose usable, unexpired stock is at or below the minimum."""
+    available = dict(
+        (
+            await db.execute(
+                select(Lot.ingredient_id, func.sum(Lot.current_qty))
+                .join(Location, Location.id == Lot.location_id)
+                .where(
+                    Location.outlet_id == outlet_id,
+                    Location.location_type.in_(["store", "prep"]),
+                    Lot.state_code == "eligible",
+                    (Lot.expiry.is_(None)) | (Lot.expiry >= today),
+                )
+                .group_by(Lot.ingredient_id)
             )
-
-    # Recent collections feed
-    receipts = (
-        await db.execute(
-            select(Receipt)
-            .where(Receipt.tenant_id == ctx.tenant_id, (Receipt.outlet_id.in_(scoped)) | (Receipt.outlet_id.is_(None)) if scoped else False)
-            .order_by(Receipt.issued_at.desc())
-            .limit(8)
-        )
-    ).scalars().all() if scoped else []
-
-    return ok(
-        {
-            "kpis": {
-                "net_sales_usd": float(q_money(net_sales)),
-                "settled_checks": len(checks),
-                "active_orders": len([o for o in orders if o.status in {"open", "submitted"}]),
-                "active_kds_tickets": len(open_tickets),
-                "seated_tables": len(open_sessions),
-                "open_shifts": len(open_shifts),
-                "low_stock_count": len(reorder_queue),
-            },
-            "revenue_series": series,
-            "channel_mix": [
-                {"channel": "takeaway", "amount": float(q_money(mix_map.get("takeaway", Decimal("0"))))},
-                {"channel": "dine_in", "amount": float(q_money(mix_map.get("dine_in", Decimal("0"))))},
-                {"channel": "delivery", "amount": float(q_money(mix_map.get("delivery", Decimal("0"))))},
-            ],
-            "reorder_queue": reorder_queue,
-            "recent_collections": [serialize_model(r) for r in receipts],
-        }
+        ).all()
     )
+    ingredients = (await db.execute(select(Ingredient).where(Ingredient.active.is_(True)).order_by(Ingredient.sku))).scalars().all()
+    return [
+        {
+            "id": str(i.id),
+            "sku": i.sku,
+            "name": i.name,
+            "name_km": i.name_km,
+            "available": float(available.get(i.id, 0) or 0),
+            "reorder_level": float(i.reorder_level),
+            "base_unit": i.base_unit,
+        }
+        for i in ingredients
+        if Decimal(str(available.get(i.id, 0) or 0)) <= Decimal(str(i.reorder_level))
+    ]
 
 
 @router.get("/search")
@@ -359,8 +316,8 @@ async def merge_customers(
     target = (await db.execute(select(Customer).where(Customer.id == target_id, Customer.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not source or not target or source.id == target.id:
         raise AppError(422, "INVALID_MERGE_TARGETS", "Distinct valid source and target customer records are required.")
-    if source.merged_to is not None:
-        raise AppError(409, "ALREADY_MERGED", "Source profile was already merged.")
+    if source.merged_to is not None or target.merged_to is not None:
+        raise AppError(409, "ALREADY_MERGED", "One of these profiles was already merged into another.")
 
     target.points_balance += source.points_balance
     source.points_balance = 0
@@ -395,6 +352,20 @@ async def list_loyalty_rules(
     return await paginate_query(db, stmt, page, page_size)
 
 
+def _parse_time(value: Any) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _check_loyalty_rule(rule: LoyaltyRule) -> None:
+    if rule.points_per_unit <= 0 or rule.minimum_spend < 0:
+        raise AppError(422, "INVALID_LOYALTY_RULE", "Points per unit must be above zero and the minimum spend cannot be negative.")
+    if rule.rounding_mode not in {"floor", "nearest"}:
+        raise AppError(422, "INVALID_LOYALTY_RULE", "Rounding must be 'floor' or 'nearest'.")
+
+
 @router.post("/loyalty-rules", status_code=201)
 async def create_loyalty_rule(
     payload: dict[str, Any] = Body(...),
@@ -410,10 +381,12 @@ async def create_loyalty_rule(
         minimum_spend=q_money(payload.get("minimum_spend", "1")),
         exclude_service_and_tax=bool(payload.get("exclude_service_and_tax", True)),
         rounding_mode=str(payload.get("rounding_mode") or "floor"),
-        version=int(payload.get("version", int(max_v) + 1)),
-        effective_at=datetime.now(timezone.utc),
-        published=bool(payload.get("published", True)),
+        version=int(max_v) + 1,
+        effective_at=_parse_time(payload.get("effective_at")) or datetime.now(timezone.utc),
+        # Goes live through publish, after a second look (FR-107).
+        published=False,
     )
+    _check_loyalty_rule(lr)
     db.add(lr)
     await db.commit()
     return ok(serialize_model(lr))
@@ -442,13 +415,18 @@ async def update_loyalty_rule(
     if not lr:
         raise AppError(404, "NOT_FOUND", "Loyalty rule not found.")
     check_row_version(lr, payload)
-    for f in ("name", "exclude_service_and_tax", "rounding_mode", "published"):
+    if lr.published:
+        raise AppError(409, "RULE_PUBLISHED_IMMUTABLE", "A published program version stays as it is; create a new version (FR-107).")
+    for f in ("name", "exclude_service_and_tax", "rounding_mode"):
         if f in payload and payload[f] is not None:
             setattr(lr, f, payload[f])
     if "points_per_unit" in payload and payload["points_per_unit"] is not None:
         lr.points_per_unit = Decimal(str(payload["points_per_unit"]))
     if "minimum_spend" in payload and payload["minimum_spend"] is not None:
         lr.minimum_spend = q_money(payload["minimum_spend"])
+    if payload.get("effective_at"):
+        lr.effective_at = _parse_time(payload["effective_at"])
+    _check_loyalty_rule(lr)
     lr.row_version += 1
     await db.commit()
     return ok(serialize_model(lr))
@@ -457,15 +435,20 @@ async def update_loyalty_rule(
 @router.post("/loyalty-rules/{rule_id}/publish")
 async def publish_loyalty_rule(
     rule_id: uuid.UUID,
-    ctx: CurrentUserContext = Depends(require_permission("crm.loyalty_rules:M")),
+    ctx: CurrentUserContext = Depends(require_permission("crm.loyalty_rules:A")),
     db: AsyncSession = Depends(get_db),
 ):
     lr = (await db.execute(select(LoyaltyRule).where(LoyaltyRule.id == rule_id, LoyaltyRule.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not lr:
         raise AppError(404, "NOT_FOUND", "Loyalty rule not found.")
+    if lr.published:
+        raise AppError(409, "INVALID_STATE", "This program version is already published.")
+    now = datetime.now(timezone.utc)
     lr.published = True
-    lr.effective_at = datetime.now(timezone.utc)
+    # A start in the future is kept; a sale never gets points by a rule published after it.
+    lr.effective_at = max(lr.effective_at if lr.effective_at.tzinfo else lr.effective_at.replace(tzinfo=timezone.utc), now)
     lr.row_version += 1
+    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "LOYALTY_RULE_PUBLISHED", str(lr.id), serialize_model(lr))
     await db.commit()
     return ok(serialize_model(lr))
 
@@ -508,48 +491,37 @@ async def get_point_event(
 @router.post("/point-events/{ref_id}/award")
 async def award_points_endpoint(
     ref_id: uuid.UUID,
-    payload: dict[str, Any] = Body(...),
+    payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ctx: CurrentUserContext = Depends(require_permission("crm.point_events:M")),
     db: AsyncSession = Depends(get_db),
 ):
-    """API-CRM-014 / FR-109 / AC-109 / TS-051: Record award once per business reference."""
-    ev_key = str(payload.get("event_key") or f"loyalty:award:{ref_id}")
-    existing = (
-        await db.execute(select(PointEvent).where(PointEvent.tenant_id == ctx.tenant_id, PointEvent.event_key == ev_key))
-    ).scalar_one_or_none()
-    if existing is not None:
-        d = serialize_model(existing)
-        d["deduplicated"] = True
-        return ok(d)
-
-    cust = (await db.execute(select(Customer).where(Customer.id == uuid.UUID(str(payload["customer_id"])), Customer.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not cust:
+    """API-CRM-014 / FR-109 / AC-109 / TS-051: points of a paid check, calculated by the program and given once."""
+    check = await _paid_check(db, ref_id)
+    known = (await db.execute(select(PointEvent).where(PointEvent.event_key == f"loyalty:award:{check.id}"))).scalar_one_or_none()
+    if known is not None:
+        return ok({**serialize_model(known), "deduplicated": True})
+    order = (await db.execute(select(Order).where(Order.id == check.order_id))).scalar_one()
+    customer_id = order.customer_id or (uuid.UUID(str(payload["customer_id"])) if payload.get("customer_id") else None)
+    if customer_id is None or await current_customer(db, customer_id) is None:
         raise AppError(404, "CUSTOMER_NOT_FOUND", "Customer not found.")
-    rule = (
-        await db.execute(select(LoyaltyRule).where(LoyaltyRule.tenant_id == ctx.tenant_id, LoyaltyRule.published.is_(True)).order_by(LoyaltyRule.version.desc()))
-    ).scalars().first()
-    if not rule:
+    if await active_loyalty_rule(db, ctx.tenant_id) is None:
         raise AppError(409, "LOYALTY_RULE_MISSING", "No published loyalty rule exists.")
-
-    pts = int(payload.get("points", 0))
-    if pts <= 0 and payload.get("eligible_spend") is not None:
-        pts = int(Decimal(str(payload["eligible_spend"])) * Decimal(str(rule.points_per_unit)))
-
-    cust.points_balance += pts
-    pe = PointEvent(
-        tenant_id=ctx.tenant_id,
-        created_by=ctx.user.id,
-        customer_id=cust.id,
-        check_id=uuid.UUID(str(payload.get("check_id") or ref_id)),
-        points=pts,
-        event_type="award",
-        event_key=ev_key,
-        rule_id=rule.id,
-    )
-    db.add(pe)
+    event = await award_check_points(db, check, customer_id, ctx.user.id)
+    if event is None:
+        raise AppError(409, "NOT_ELIGIBLE", "This check does not reach the minimum spend of the program.")
+    order.customer_id = order.customer_id or event.customer_id
     await db.commit()
-    return ok(serialize_model(pe))
+    return ok(serialize_model(event))
+
+
+async def _paid_check(db: AsyncSession, check_id: uuid.UUID) -> Check:
+    check = (await db.execute(select(Check).where(Check.id == check_id))).scalar_one_or_none()
+    if check is None:
+        raise AppError(404, "CHECK_NOT_FOUND", "Check not found.")
+    if check.status != "settled":
+        raise AppError(409, "CHECK_NOT_SETTLED", "Points are only given for a paid check.")
+    return check
 
 
 @router.post("/point-events/{ref_id}/redeem")
@@ -560,32 +532,38 @@ async def redeem_points_endpoint(
     ctx: CurrentUserContext = Depends(require_permission("crm.point_events:M")),
     db: AsyncSession = Depends(get_db),
 ):
-    ev_key = str(payload.get("event_key") or f"loyalty:redeem:{ref_id}")
-    existing = (
-        await db.execute(select(PointEvent).where(PointEvent.tenant_id == ctx.tenant_id, PointEvent.event_key == ev_key))
-    ).scalar_one_or_none()
-    if existing is not None:
-        return ok(serialize_model(existing))
-
-    cust = (await db.execute(select(Customer).where(Customer.id == uuid.UUID(str(payload["customer_id"])), Customer.tenant_id == ctx.tenant_id))).scalar_one()
-    pts = abs(int(payload["points"]))
-    if cust.points_balance < pts:
-        raise AppError(409, "INSUFFICIENT_POINTS", f"Customer has {cust.points_balance} pts, cannot redeem {pts}.")
-    rule = (await db.execute(select(LoyaltyRule).where(LoyaltyRule.tenant_id == ctx.tenant_id))).scalars().first()
-    cust.points_balance -= pts
-    pe = PointEvent(
+    """FR-109: one redemption per check."""
+    key = f"loyalty:redeem:{ref_id}"
+    known = (await db.execute(select(PointEvent).where(PointEvent.event_key == key))).scalar_one_or_none()
+    if known is not None:
+        return ok({**serialize_model(known), "deduplicated": True})
+    if (await db.execute(select(Check.id).where(Check.id == ref_id))).first() is None:
+        raise AppError(404, "CHECK_NOT_FOUND", "Check not found.")
+    points = int(payload["points"])
+    if points <= 0:
+        raise AppError(422, "INVALID_POINTS", "The points to redeem must be more than zero.")
+    customer = await current_customer(db, uuid.UUID(str(payload["customer_id"])))
+    if customer is None:
+        raise AppError(404, "CUSTOMER_NOT_FOUND", "Customer not found.")
+    if customer.points_balance < points:
+        raise AppError(409, "INSUFFICIENT_POINTS", f"Customer has {customer.points_balance} pts, cannot redeem {points}.")
+    rule = await active_loyalty_rule(db, ctx.tenant_id)
+    if rule is None:
+        raise AppError(409, "LOYALTY_RULE_MISSING", "No published loyalty rule exists.")
+    customer.points_balance -= points
+    event = PointEvent(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
-        customer_id=cust.id,
-        check_id=uuid.UUID(str(payload.get("check_id") or ref_id)),
-        points=-pts,
+        customer_id=customer.id,
+        check_id=ref_id,
+        points=-points,
         event_type="redeem",
-        event_key=ev_key,
+        event_key=key,
         rule_id=rule.id,
     )
-    db.add(pe)
+    db.add(event)
     await db.commit()
-    return ok(serialize_model(pe))
+    return ok(serialize_model(event))
 
 
 @router.post("/point-events/{pe_id}/reverse")
@@ -593,32 +571,50 @@ async def reverse_point_event(
     pe_id: uuid.UUID,
     payload: dict[str, Any] = Body(default={}),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
-    ctx: CurrentUserContext = Depends(require_permission("crm.point_events:M")),
+    ctx: CurrentUserContext = Depends(require_permission("crm.point_events:A")),
     db: AsyncSession = Depends(get_db),
 ):
-    orig = (await db.execute(select(PointEvent).where(PointEvent.id == pe_id, PointEvent.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not orig:
+    """FR-110: takes back what is still left of an award or a redemption, in one correction."""
+    original = (await db.execute(select(PointEvent).where(PointEvent.id == pe_id))).scalar_one_or_none()
+    if not original:
         raise AppError(404, "NOT_FOUND", "Point event not found.")
-    ev_key = f"loyalty:rev:{orig.id}"
-    existing = (await db.execute(select(PointEvent).where(PointEvent.tenant_id == ctx.tenant_id, PointEvent.event_key == ev_key))).scalar_one_or_none()
-    if existing:
-        return ok(serialize_model(existing))
-    rev_pts = -int(payload.get("points", orig.points))
-    cust = (await db.execute(select(Customer).where(Customer.id == orig.customer_id))).scalar_one()
-    cust.points_balance += rev_pts
-    rev = PointEvent(
+    if original.event_type == "reverse":
+        raise AppError(409, "INVALID_STATE", "A reversal cannot be reversed.")
+    key = f"loyalty:rev:{original.id}"
+    known = (await db.execute(select(PointEvent).where(PointEvent.event_key == key))).scalar_one_or_none()
+    if known:
+        return ok({**serialize_model(known), "deduplicated": True})
+    # Refunds of the same check may have taken back a part already.
+    opposite = PointEvent.points < 0 if original.points > 0 else PointEvent.points > 0
+    taken = (
+        await db.execute(
+            select(func.coalesce(func.sum(PointEvent.points), 0)).where(
+                PointEvent.check_id == original.check_id, PointEvent.event_type == "reverse", opposite
+            )
+        )
+    ).scalar_one()
+    left = original.points + int(taken)
+    if left == 0:
+        raise AppError(409, "ALREADY_REVERSED", "These points were already taken back.")
+    amount = abs(int(payload["points"])) if payload.get("points") is not None else abs(left)
+    if not 0 < amount <= abs(left):
+        raise AppError(422, "INVALID_POINTS", f"At most {abs(left)} points can be reversed.")
+    signed = -amount if original.points > 0 else amount
+    customer = await current_customer(db, original.customer_id)
+    customer.points_balance += signed
+    event = PointEvent(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
-        customer_id=orig.customer_id,
-        check_id=orig.check_id,
-        points=rev_pts,
+        customer_id=customer.id,
+        check_id=original.check_id,
+        points=signed,
         event_type="reverse",
-        event_key=ev_key,
-        rule_id=orig.rule_id,
+        event_key=key,
+        rule_id=original.rule_id,
     )
-    db.add(rev)
+    db.add(event)
     await db.commit()
-    return ok(serialize_model(rev))
+    return ok(serialize_model(event))
 
 
 @router.get("/consents")
@@ -642,6 +638,10 @@ async def create_consent(
     db: AsyncSession = Depends(get_db),
 ):
     """FR-111 / AC-111: Separate pickup_notice from promotional opt-ins."""
+    if payload.get("purpose", "pickup_notice") not in {"pickup_notice", "promotional"}:
+        raise AppError(422, "INVALID_PURPOSE", "The purpose is either pickup_notice or promotional.")
+    if (await db.execute(select(Customer.id).where(Customer.id == uuid.UUID(str(payload["customer_id"]))))).first() is None:
+        raise AppError(404, "CUSTOMER_NOT_FOUND", "Customer not found.")
     cs = Consent(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
@@ -750,7 +750,7 @@ async def list_channel_orders(
     db: AsyncSession = Depends(get_db),
 ):
     stmt = apply_outlet_scope(select(ChannelOrder), ChannelOrder, ctx, outlet_id).order_by(ChannelOrder.created_at.desc())
-    return await paginate_query(db, stmt, page, page_size)
+    return await paginate_query(db, stmt, page, page_size, serializer=lambda r: _serialize_channel_order(r, ctx))
 
 
 @router.post("/channel-orders", status_code=201)
@@ -761,109 +761,49 @@ async def create_or_ingest_channel_order(
 ):
     """
     FR-113, FR-114 / AC-113, AC-114 / TS-053, TS-072:
-    - Deduplicate external orders by (outlet_id, partner_code, external_ref): two arrivals of EXT17 -> 1 internal order!
-    - Hold unmapped menu codes in 'review_required' without firing a kitchen ticket!
+    - One internal order per outlet, partner and partner reference, however often it arrives.
+    - An order that does not fit our menu or our total waits in 'review_required' and never reaches a station.
     """
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    oid = target_outlet_id(ctx, payload)
     partner = str(payload["partner_code"]).strip()
     ext_ref = str(payload["external_ref"]).strip()
-
+    if not partner or not ext_ref:
+        raise AppError(422, "PARTNER_REFERENCE_REQUIRED", "The partner and its order reference are required.")
     existing = (
         await db.execute(
-            select(ChannelOrder).where(
-                ChannelOrder.outlet_id == oid,
-                ChannelOrder.partner_code == partner,
-                ChannelOrder.external_ref == ext_ref,
-            )
+            select(ChannelOrder).where(ChannelOrder.outlet_id == oid, ChannelOrder.partner_code == partner, ChannelOrder.external_ref == ext_ref)
         )
     ).scalar_one_or_none()
     if existing is not None:
-        d = serialize_model(existing)
-        d["deduplicated"] = True
-        return ok(d)
-
-    # Validate item mapping if items list provided (FR-114)
-    items_in = payload.get("items") or []
-    unmapped = False
-    resolved_variants: list[tuple[Variant, Decimal]] = []
-    for it in items_in:
-        v: Variant | None = None
-        if it.get("variant_id"):
-            try:
-                v = (await db.execute(select(Variant).where(Variant.id == uuid.UUID(str(it["variant_id"])), Variant.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-            except Exception:
-                v = None
-        elif it.get("sku"):
-            mi = (await db.execute(select(MenuItem).where(MenuItem.tenant_id == ctx.tenant_id, MenuItem.sku == str(it["sku"])))).scalar_one_or_none()
-            if mi:
-                v = (await db.execute(select(Variant).where(Variant.item_id == mi.id, Variant.available.is_(True)))).scalars().first()
-        if v is None or not v.available:
-            unmapped = True
-        else:
-            resolved_variants.append((v, q_qty(it.get("quantity", 1))))
+        return ok({**_serialize_channel_order(existing, ctx), "deduplicated": True})
 
     outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
-    promised = (
-        datetime.fromisoformat(str(payload["promised_at"]).replace("Z", "+00:00"))
-        if payload.get("promised_at")
-        else datetime.now(timezone.utc) + timedelta(minutes=25)
-    )
-
-    internal_order: Order | None = None
-    if not unmapped:
-        term = (await db.execute(select(Terminal).where(Terminal.outlet_id == outlet.id, Terminal.enabled.is_(True)))).scalars().first()
-        bdate = compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff)
-        doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "ORD", period_key=str(bdate.year))
-        internal_order = Order(
-            tenant_id=ctx.tenant_id,
-            created_by=ctx.user.id,
-            outlet_id=outlet.id,
-            doc_no=doc_no,
-            status="open",
-            terminal_id=term.id,
-            channel="delivery",
-            pickup_no=f"D-{ext_ref}",
-            business_date=bdate,
-            order_version=1,
-            service_policy="postpay",
-            send_revision=0,
-        )
-        db.add(internal_order)
-        await db.flush()
-        for v, q_item in resolved_variants:
-            mi = (await db.execute(select(MenuItem).where(MenuItem.id == v.item_id))).scalar_one()
-            db.add(
-                OrderLine(
-                    tenant_id=ctx.tenant_id,
-                    created_by=ctx.user.id,
-                    order_id=internal_order.id,
-                    variant_id=v.id,
-                    quantity=q_item,
-                    billable_qty=q_item,
-                    unit_price=v.price,
-                    option_snapshot={"options": []},
-                    route_snapshot={"station_id": str(mi.station_id)},
-                    line_state="draft",
-                )
-            )
-        await db.flush()
-
+    mapped = await map_partner_order(db, outlet, payload.get("items"), payload.get("total"))
+    order = None if mapped.issues else await create_internal_order(db, outlet, ctx.user.id, ext_ref, mapped)
     co = ChannelOrder(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
         outlet_id=outlet.id,
-        order_id=internal_order.id if internal_order else None,
+        order_id=order.id if order else None,
         partner_code=partner,
         external_ref=ext_ref,
-        promised_at=promised,
-        status="review_required" if unmapped else "pending_review",
-        payload=payload,
+        promised_at=_parse_time(payload.get("promised_at")) or datetime.now(timezone.utc) + timedelta(minutes=25),
+        status="pending_review" if order else "review_required",
+        payload={**payload, "review_notes": mapped.issues, "our_total": str(mapped.total)},
     )
     db.add(co)
     await db.commit()
+    return ok({**_serialize_channel_order(co, ctx), "deduplicated": False})
+
+
+def _serialize_channel_order(co: ChannelOrder, ctx: CurrentUserContext) -> dict[str, Any]:
+    """SEC-22: what the partner sent may name the guest, so other roles only see the items and totals."""
     d = serialize_model(co)
-    d["deduplicated"] = False
-    return ok(d)
+    content = co.payload or {}
+    d["review_notes"] = content.get("review_notes", [])
+    if not ctx.can_view_delivery_pii:
+        d["payload"] = {k: content[k] for k in ("items", "total", "review_notes", "our_total") if k in content}
+    return d
 
 
 @router.get("/channel-orders/{co_id}")
@@ -875,7 +815,7 @@ async def get_channel_order(
     co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id, ChannelOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not co:
         raise AppError(404, "NOT_FOUND", "Channel order not found.")
-    return ok(serialize_model(co))
+    return ok(_serialize_channel_order(co, ctx))
 
 
 @router.patch("/channel-orders/{co_id}")
@@ -885,15 +825,23 @@ async def update_channel_order(
     ctx: CurrentUserContext = Depends(require_permission("dlv.channel_orders:U")),
     db: AsyncSession = Depends(get_db),
 ):
-    co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id, ChannelOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    """FR-114: the review itself. Corrected items are checked again; the status only follows from that check."""
+    co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id))).scalar_one_or_none()
     if not co:
         raise AppError(404, "NOT_FOUND", "Channel order not found.")
     check_row_version(co, payload)
-    if "status" in payload and payload["status"]:
-        co.status = str(payload["status"])
+    if co.status != "review_required":
+        raise AppError(409, "INVALID_STATE", "Only a partner order waiting for review can be corrected.")
+    content = {**(co.payload or {}), **{k: payload[k] for k in ("items", "total") if k in payload}}
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == co.outlet_id))).scalar_one()
+    mapped = await map_partner_order(db, outlet, content.get("items"), content.get("total"))
+    if not mapped.issues:
+        co.order_id = (await create_internal_order(db, outlet, ctx.user.id, co.external_ref, mapped)).id
+        co.status = "pending_review"
+    co.payload = {**content, "review_notes": mapped.issues, "our_total": str(mapped.total)}
     co.row_version += 1
     await db.commit()
-    return ok(serialize_model(co))
+    return ok(_serialize_channel_order(co, ctx))
 
 
 @router.post("/channel-orders/{co_id}/accept")
@@ -910,16 +858,18 @@ async def accept_channel_order(
     co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id, ChannelOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not co:
         raise AppError(404, "NOT_FOUND", "Channel order not found.")
+    if co.status == "rejected":
+        raise AppError(409, "INVALID_STATE", "A rejected partner order cannot be accepted.")
     if co.status == "review_required" or co.order_id is None:
         raise AppError(409, "UNMAPPED_CHANNEL_ITEMS", "Channel order has unmapped items and cannot fire tickets before mapping review (FR-114 / AC-114).")
     if co.status == "accepted":
-        return ok(serialize_model(co))
+        return ok(_serialize_channel_order(co, ctx))
 
     order = (await db.execute(select(Order).where(Order.id == co.order_id))).scalar_one()
     await submit_order_to_stations(db, order, ctx.user.id, ctx.user.login_name, send_key=f"partner:{co.id}")
     co.status = "accepted"
     co.row_version += 1
-    res = ok(serialize_model(co))
+    res = ok(_serialize_channel_order(co, ctx))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"co_accept:{co_id}", idempotency_key, payload, res)
     await db.commit()
     return res
@@ -935,10 +885,20 @@ async def reject_channel_order(
     co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id, ChannelOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not co:
         raise AppError(404, "NOT_FOUND", "Channel order not found.")
+    if co.status not in {"pending_review", "review_required"}:
+        raise AppError(409, "INVALID_STATE", "Only a partner order that is not accepted yet can be rejected.")
+    if co.order_id is not None:
+        order = (await db.execute(select(Order).where(Order.id == co.order_id))).scalar_one()
+        order.status = "cancelled"
+        order.row_version += 1
     co.status = "rejected"
     co.row_version += 1
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "CHANNEL_ORDER_REJECTED", str(co.id),
+        {"external_ref": co.external_ref, "reason": payload.get("reason")}, outlet_id=co.outlet_id,
+    )
     await db.commit()
-    return ok(serialize_model(co))
+    return ok(_serialize_channel_order(co, ctx))
 
 
 @router.get("/channel-orders/{co_id}/history")
@@ -1015,15 +975,29 @@ async def create_pickup_entry(
     ctx: CurrentUserContext = Depends(require_permission("dlv.pickup_queue:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
+    order = await _order_in_progress(db, payload["order_id"])
+    code = str(payload.get("public_code") or order.pickup_no or "").strip().upper()
+    if not code:
+        raise AppError(422, "PUBLIC_CODE_REQUIRED", "A public pickup code is required.")
+    clash = (
+        await db.execute(
+            select(PickupQueue).where(
+                PickupQueue.outlet_id == order.outlet_id,
+                (PickupQueue.order_id == order.id)
+                | ((PickupQueue.public_code == code) & PickupQueue.state.in_(["preparing", "ready"])),
+            )
+        )
+    ).scalars().first()
+    if clash is not None:
+        raise AppError(409, "DUPLICATE_PICKUP", "This order or this code is already on the pickup board.")
     pq = PickupQueue(
         tenant_id=ctx.tenant_id,
         created_by=ctx.user.id,
-        outlet_id=oid,
-        order_id=uuid.UUID(str(payload["order_id"])),
-        public_code=str(payload["public_code"]).upper(),
+        outlet_id=order.outlet_id,
+        order_id=order.id,
+        public_code=code,
         counter_label=str(payload.get("counter_label") or "Counter 1"),
-        state=str(payload.get("state") or "preparing"),
+        state="preparing",
     )
     db.add(pq)
     await db.commit()
@@ -1081,6 +1055,11 @@ async def announce_pickup_ready(
     pq = (await db.execute(select(PickupQueue).where(PickupQueue.id == pq_id, PickupQueue.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not pq:
         raise AppError(404, "NOT_FOUND", "Pickup queue entry not found.")
+    if pq.state == "ready":
+        return await get_pickup_entry(pq_id, ctx, db)
+    if pq.state != "preparing":
+        raise AppError(409, "INVALID_STATE", "Only an order in preparation can be announced.")
+    await _require_kitchen_done(db, pq.order_id)
     pq.state = "ready"
     pq.ready_at = datetime.now(timezone.utc)
     pq.row_version += 1
@@ -1099,12 +1078,12 @@ async def collect_pickup_entry(
     pq = (await db.execute(select(PickupQueue).where(PickupQueue.id == pq_id, PickupQueue.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not pq:
         raise AppError(404, "NOT_FOUND", "Pickup queue entry not found.")
-    pq.state = "collected"
-    pq.collected_at = datetime.now(timezone.utc)
+    if pq.state != "ready":
+        raise AppError(409, "INVALID_STATE", "Only an order that is ready can be collected.")
     pq.row_version += 1
-    order = (await db.execute(select(Order).where(Order.id == pq.order_id))).scalar_one_or_none()
-    if order and order.status == "submitted":
-        order.status = "fulfilled"
+    order = (await db.execute(select(Order).where(Order.id == pq.order_id))).scalar_one()
+    await _hand_over(db, order)
+    await close_order_if_complete(db, order)
     await db.commit()
     return await get_pickup_entry(pq_id, ctx, db)
 
@@ -1116,6 +1095,37 @@ async def pickup_queue_history(
     db: AsyncSession = Depends(get_db),
 ):
     return await entity_history_response(db, ctx.tenant_id, pq_id)
+
+
+async def _order_in_progress(db: AsyncSession, order_id: Any) -> Order:
+    order = (await db.execute(select(Order).where(Order.id == uuid.UUID(str(order_id))))).scalar_one_or_none()
+    if order is None:
+        raise AppError(404, "ORDER_NOT_FOUND", "Order not found.")
+    if order.status not in {"submitted", "fulfilled"}:
+        raise AppError(409, "INVALID_STATE", "The order must be sent to the stations first and must not be closed or cancelled.")
+    return order
+
+
+async def _require_kitchen_done(db: AsyncSession, order_id: uuid.UUID) -> None:
+    waiting = (
+        await db.execute(select(Ticket.id).where(Ticket.order_id == order_id, Ticket.status.in_(["queued", "acknowledged", "preparing"])).limit(1))
+    ).first()
+    if waiting:
+        raise AppError(409, "OUTSTANDING_STATION_ITEMS", "The stations are still preparing this order (FR-041).")
+
+
+async def _hand_over(db: AsyncSession, order: Order) -> None:
+    """The food left the counter: with the guest or with the courier."""
+    await _require_kitchen_done(db, order.id)
+    now = datetime.now(timezone.utc)
+    for ticket in (await db.execute(select(Ticket).where(Ticket.order_id == order.id, Ticket.status == "ready"))).scalars().all():
+        ticket.status = "handed_over"
+    entry = (await db.execute(select(PickupQueue).where(PickupQueue.order_id == order.id))).scalars().first()
+    if entry is not None and entry.state != "collected":
+        entry.state, entry.collected_at = "collected", now
+    if order.status == "submitted":
+        order.status = "fulfilled"
+        order.row_version += 1
 
 
 def _serialize_dispatch(d_obj: Dispatch, ctx: CurrentUserContext) -> dict[str, Any]:
@@ -1145,16 +1155,22 @@ async def create_dispatch(
     ctx: CurrentUserContext = Depends(require_permission("dlv.dispatches:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    oid = uuid.UUID(str(payload.get("outlet_id") or ctx.active_outlet_id))
-    outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
+    order = await _order_in_progress(db, payload["order_id"])
+    if order.channel != "delivery":
+        raise AppError(422, "NOT_A_DELIVERY", "Only a delivery order can be given to a courier.")
+    if not str(payload.get("delivery_address") or "").strip():
+        raise AppError(422, "ADDRESS_REQUIRED", "The delivery address is required.")
+    if (await db.execute(select(Dispatch.id).where(Dispatch.order_id == order.id))).first():
+        raise AppError(409, "DUPLICATE_DISPATCH", "This order already has a courier dispatch.")
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == order.outlet_id))).scalar_one()
     doc_no = await next_document_number(db, ctx.tenant_id, outlet.code, "DSP")
     dsp = Dispatch(
         tenant_id=ctx.tenant_id,
-        outlet_id=oid,
+        outlet_id=order.outlet_id,
         created_by=ctx.user.id,
         doc_no=doc_no,
         status="ready",
-        order_id=uuid.UUID(str(payload["order_id"])),
+        order_id=order.id,
         courier_ref=str(payload.get("courier_ref") or "COURIER-01"),
         delivery_address=str(payload["delivery_address"]),
         recipient_phone=str(payload.get("recipient_phone") or ""),
@@ -1188,7 +1204,9 @@ async def update_dispatch(
     if not dsp:
         raise AppError(404, "NOT_FOUND", "Dispatch not found.")
     check_row_version(dsp, payload)
-    for f in ("courier_ref", "delivery_address", "recipient_phone", "proof_ref"):
+    if dsp.status == "delivered":
+        raise AppError(409, "INVALID_STATE", "A completed delivery can no longer be changed.")
+    for f in ("courier_ref", "delivery_address", "recipient_phone"):
         if f in payload and payload[f] is not None:
             setattr(dsp, f, payload[f])
     dsp.row_version += 1
@@ -1211,6 +1229,12 @@ async def release_dispatch_to_courier(
     dsp = (await db.execute(select(Dispatch).where(Dispatch.id == dsp_id, Dispatch.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not dsp:
         raise AppError(404, "NOT_FOUND", "Dispatch not found.")
+    if dsp.status != "ready":
+        raise AppError(409, "INVALID_STATE", "This delivery was already handed to a courier.")
+    order = (await db.execute(select(Order).where(Order.id == dsp.order_id))).scalar_one()
+    if order.status not in {"submitted", "fulfilled"}:
+        raise AppError(409, "INVALID_STATE", "The order is not ready for a courier.")
+    await _hand_over(db, order)
     if payload.get("courier_ref"):
         dsp.courier_ref = str(payload["courier_ref"])
     dsp.status = "dispatched"
@@ -1237,13 +1261,21 @@ async def complete_dispatch_delivery(
     dsp = (await db.execute(select(Dispatch).where(Dispatch.id == dsp_id, Dispatch.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not dsp or dsp.status != "dispatched":
         raise AppError(409, "INVALID_STATE", "Courier handoff must be recorded ('dispatched') before completing delivery (FR-117).")
-    dsp.proof_ref = str(payload.get("proof_ref") or f"PROOF-{dsp.doc_no}")
+    if not str(payload.get("proof_ref") or "").strip():
+        raise AppError(422, "PROOF_REQUIRED", "Enter the delivery proof, such as the recipient's name or a photo reference (FR-117).")
+    dsp.proof_ref = str(payload["proof_ref"]).strip()
     dsp.status = "delivered"
     dsp.delivered_at = datetime.now(timezone.utc)
     dsp.row_version += 1
     order = (await db.execute(select(Order).where(Order.id == dsp.order_id))).scalar_one_or_none()
     if order:
-        order.status = "closed"
+        # A partner order is paid through the partner's settlement; any other delivery closes once its bill is paid.
+        by_partner = (await db.execute(select(ChannelOrder.id).where(ChannelOrder.order_id == order.id))).first()
+        if by_partner and order.status == "fulfilled":
+            order.status = "closed"
+            order.row_version += 1
+        else:
+            await close_order_if_complete(db, order)
     res = ok(_serialize_dispatch(dsp, ctx))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"dsp_complete:{dsp_id}", idempotency_key, payload, res)
     await db.commit()
@@ -1279,23 +1311,22 @@ async def create_partner_settlement(
 ):
     """
     FR-119, FR-120 / AC-119, AC-120 / TS-056, TS-081 / EX-05:
-    - Record platform fee separately from gross food sales: net expected = gross - fee ($20 - $3 = $17).
-    - Flag missing or short provider settlement ($16 received vs $17 expected -> $1.00 shortage exception!).
+    - The platform fee is kept apart from gross food sales: $20 gross less $3 fee is $17 expected.
+    - Missing or short money is an exception: $16 received against $17 expected leaves $1.
     """
-    co_id = uuid.UUID(str(payload["channel_order_id"]))
-    co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == co_id, ChannelOrder.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    co = (await db.execute(select(ChannelOrder).where(ChannelOrder.id == uuid.UUID(str(payload["channel_order_id"]))))).scalar_one_or_none()
     if not co:
         raise AppError(404, "CHANNEL_ORDER_NOT_FOUND", "Channel order not found.")
-    gross = q_money(payload["gross"])
-    fee = q_money(payload.get("fee", 0))
-    net = q_money(gross - fee)
-    rec_val = q_money(payload["received"]) if payload.get("received") is not None else None
-    shortage = Decimal("0.00")
-    st = "pending"
-    if rec_val is not None:
-        shortage = max(Decimal("0.00"), q_money(net - rec_val))
-        st = "exception" if rec_val != net else "reconciled"
-
+    if co.status != "accepted":
+        raise AppError(409, "INVALID_STATE", "Only an accepted partner order can be settled.")
+    if (await db.execute(select(PartnerSettlement.id).where(PartnerSettlement.channel_order_id == co.id))).first():
+        raise AppError(409, "DUPLICATE_SETTLEMENT", "This partner order already has a settlement.")
+    if co.order_id and (await db.execute(select(Check.id).where(Check.order_id == co.order_id, Check.status.in_(["settled", "split"])))).first():
+        raise AppError(409, "PAID_AT_OUTLET", "This order was paid at the outlet, so the partner owes nothing for it.")
+    gross, fee = q_money(payload["gross"]), q_money(payload.get("fee", 0))
+    if gross <= 0 or fee < 0 or fee > gross:
+        raise AppError(422, "INVALID_AMOUNT", "Gross sales must be above zero and the fee cannot exceed them.")
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == co.outlet_id))).scalar_one()
     ps = PartnerSettlement(
         tenant_id=ctx.tenant_id,
         outlet_id=co.outlet_id,
@@ -1303,26 +1334,58 @@ async def create_partner_settlement(
         channel_order_id=co.id,
         gross=gross,
         fee=fee,
-        net=net,
-        currency=str(payload.get("currency") or "USD"),
-        received=rec_val,
-        shortage=shortage,
-        status=st,
+        net=gross - fee,
+        currency=str(payload.get("currency") or outlet.base_currency),
+        shortage=Decimal("0"),
+        status="pending",
     )
     db.add(ps)
     await db.flush()
-
-    outlet = (await db.execute(select(Outlet).where(Outlet.id == co.outlet_id))).scalar_one()
-    bdate = compute_trading_date(zone_name=outlet.zone, cutoff_hhmm=outlet.trading_cutoff)
-    if gross > Decimal("0"):
-        j_lines = [{"account_code": "103", "debit": net, "credit": Decimal("0"), "description": f"Partner receivable {co.external_ref}"}]
-        if fee > Decimal("0"):
-            j_lines.append({"account_code": "502", "debit": fee, "credit": Decimal("0"), "description": f"Platform fee {co.external_ref}"})
-        j_lines.append({"account_code": "400", "debit": Decimal("0"), "credit": gross, "description": f"Partner gross food sales {co.external_ref}"})
-        await post_balanced_journal(db, ctx.tenant_id, outlet.id, f"PARTNER:{co.external_ref}:{ps.id}", ps.currency, bdate, j_lines, ctx.user.id)
-
+    lines = [
+        {"account_code": "103", "debit": ps.net, "credit": Decimal("0"), "description": f"Partner receivable {co.external_ref}"},
+        {"account_code": "502", "debit": fee, "credit": Decimal("0"), "description": f"Platform fee {co.external_ref}"},
+        {"account_code": "400", "debit": Decimal("0"), "credit": gross, "description": f"Partner gross food sales {co.external_ref}"},
+    ]
+    await post_balanced_journal(db, ctx.tenant_id, outlet.id, f"PARTNER:{co.external_ref}:{ps.id}", ps.currency, _today(outlet), lines, ctx.user.id)
+    if payload.get("received") is not None:
+        await _record_remittance(db, ctx, ps, payload["received"])
     await db.commit()
     return ok(serialize_model(ps))
+
+
+def _today(outlet: Outlet) -> date:
+    return compute_trading_date(datetime.now(timezone.utc), outlet.zone, outlet.trading_cutoff)
+
+
+async def _record_remittance(db: AsyncSession, ctx: CurrentUserContext, ps: PartnerSettlement, value: Any) -> None:
+    """Total received from the partner so far. The difference to the last entry is booked against the receivable."""
+    received = q_money(value)
+    before = q_money(ps.received or 0)
+    if received < before or received < 0:
+        raise AppError(422, "INVALID_AMOUNT", "Enter the total received so far; it cannot go down.")
+    ps.received = received
+    ps.shortage = max(Decimal("0.00"), q_money(ps.net) - received)
+    ps.status = "reconciled" if received == q_money(ps.net) else "exception"
+    if received > before:
+        outlet = (await db.execute(select(Outlet).where(Outlet.id == ps.outlet_id))).scalar_one()
+        amount = received - before
+        await post_balanced_journal(
+            db, ctx.tenant_id, outlet.id, f"PARTNER_RECEIVED:{ps.id}:{received}", ps.currency, _today(outlet),
+            [
+                {"account_code": "102", "debit": amount, "credit": Decimal("0"), "description": "Partner remittance"},
+                {"account_code": "103", "debit": Decimal("0"), "credit": amount, "description": "Partner remittance"},
+            ],
+            ctx.user.id,
+        )
+
+
+async def _open_settlement(db: AsyncSession, ps_id: uuid.UUID) -> PartnerSettlement:
+    ps = (await db.execute(select(PartnerSettlement).where(PartnerSettlement.id == ps_id).with_for_update())).scalar_one_or_none()
+    if not ps:
+        raise AppError(404, "NOT_FOUND", "Partner settlement not found.")
+    if ps.status == "reconciled":
+        raise AppError(409, "INVALID_STATE", "This settlement is already reconciled.")
+    return ps
 
 
 @router.get("/partner-settlements/{ps_id}")
@@ -1344,14 +1407,10 @@ async def update_partner_settlement(
     ctx: CurrentUserContext = Depends(require_permission("dlv.partner_settlements:U")),
     db: AsyncSession = Depends(get_db),
 ):
-    ps = (await db.execute(select(PartnerSettlement).where(PartnerSettlement.id == ps_id, PartnerSettlement.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not ps:
-        raise AppError(404, "NOT_FOUND", "Partner settlement not found.")
+    ps = await _open_settlement(db, ps_id)
     check_row_version(ps, payload)
-    if "received" in payload and payload["received"] is not None:
-        ps.received = q_money(payload["received"])
-        ps.shortage = max(Decimal("0.00"), q_money(Decimal(str(ps.net)) - ps.received))
-        ps.status = "exception" if ps.received != q_money(ps.net) else "reconciled"
+    if payload.get("received") is not None:
+        await _record_remittance(db, ctx, ps, payload["received"])
     ps.row_version += 1
     await db.commit()
     return ok(serialize_model(ps))
@@ -1364,17 +1423,9 @@ async def reconcile_partner_settlement(
     ctx: CurrentUserContext = Depends(require_permission("dlv.partner_settlements:M")),
     db: AsyncSession = Depends(get_db),
 ):
-    ps = (await db.execute(select(PartnerSettlement).where(PartnerSettlement.id == ps_id, PartnerSettlement.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not ps:
-        raise AppError(404, "NOT_FOUND", "Partner settlement not found.")
-    if payload.get("received") is not None:
-        ps.received = q_money(payload["received"])
-    if ps.received is None:
-        ps.shortage = q_money(ps.net)
-        ps.status = "exception"
-    else:
-        ps.shortage = max(Decimal("0.00"), q_money(Decimal(str(ps.net)) - Decimal(str(ps.received))))
-        ps.status = "exception" if Decimal(str(ps.received)) != q_money(ps.net) else "reconciled"
+    """FR-120: money that did not arrive, or arrived short, stays open as an exception."""
+    ps = await _open_settlement(db, ps_id)
+    await _record_remittance(db, ctx, ps, payload.get("received") if payload.get("received") is not None else ps.received or 0)
     ps.row_version += 1
     await db.commit()
     return ok(serialize_model(ps))
@@ -1393,7 +1444,7 @@ async def partner_settlement_history(
 
 @router.get("/reports/catalog")
 async def get_reports_catalog(ctx: CurrentUserContext = Depends(get_current_user)):
-    return ok({"reports": REPORT_CATALOGUE, "cost_visible": ctx.can_view_cost})
+    return ok({"reports": visible_reports(ctx), "cost_visible": ctx.can_view_cost})
 
 
 @router.get("/report-runs")
@@ -1404,10 +1455,14 @@ async def list_report_runs(
     ctx: CurrentUserContext = Depends(require_permission("rpt.report_runs:V")),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(ReportRun).where(ReportRun.tenant_id == ctx.tenant_id).order_by(ReportRun.cutoff_at.desc())
+    codes = [r["code"] for r in visible_reports(ctx)]
+    stmt = select(ReportRun).where(ReportRun.report_code.in_(codes)).order_by(ReportRun.cutoff_at.desc())
+    if not ctx.can_view_cost:
+        stmt = stmt.where(ReportRun.requested_by == ctx.user.id)
     if report_code:
         stmt = stmt.where(ReportRun.report_code == report_code)
-    return await paginate_query(db, stmt, page, page_size)
+    # The rows themselves come with the single run, where the viewer's outlets are checked.
+    return await paginate_query(db, stmt, page, page_size, serializer=lambda r: {k: v for k, v in serialize_model(r).items() if k != "snapshot"})
 
 
 @router.post("/report-runs/run")
@@ -1473,6 +1528,14 @@ async def get_report_run(
     rr = (await db.execute(select(ReportRun).where(ReportRun.id == run_id, ReportRun.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not rr:
         raise AppError(404, "NOT_FOUND", "Report run not found.")
+    mine = {o.code for o in (await db.execute(select(Outlet).where(Outlet.id.in_(ctx.scope_outlet_ids)))).scalars().all()}
+    filters = rr.filters or {}
+    if (
+        not set(filters.get("scoped_outlets") or []) <= mine
+        or (filters.get("cost_visible") and not ctx.can_view_cost)
+        or rr.report_code not in {r["code"] for r in visible_reports(ctx)}
+    ):
+        raise AppError(403, "REPORT_FORBIDDEN", "This saved report covers outlets or costs outside your access (FR-129).")
     return ok(serialize_model(rr))
 
 
@@ -1495,12 +1558,22 @@ async def export_report_file(
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if not ctx.can("RPT", "view"):
-        raise AppError(403, "PERMISSION_DENIED", "Report view permission required.")
+    if not ctx.can("RPT", "export"):
+        raise AppError(403, "PERMISSION_DENIED", "Report export permission required.")
+    if format.lower() not in {"pdf", "xlsx", "excel"}:
+        raise AppError(422, "INVALID_FORMAT", "The format is pdf or xlsx.")
     oid = uuid.UUID(outlet_id) if outlet_id else None
     df = date.fromisoformat(date_from) if date_from else None
     dt = date.fromisoformat(date_to) if date_to else None
     res = await execute_report(db, ctx, report_code.upper(), outlet_id=oid, date_from=df, date_to=dt)
+
+    # SEC-29: who took which data out of the system.
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "REPORT_EXPORTED", res["report_code"],
+        {"format": format.lower(), "outlets": res["scoped_outlets"], "date_from": date_from, "date_to": date_to, "row_count": res["row_count"]},
+        outlet_id=oid or ctx.active_outlet_id,
+    )
+    await db.commit()
 
     title = f"{res['report_code']} — {res['title']}"
     subtitle = f"Outlets: {', '.join(res['scoped_outlets'])} · Cutoff: {res['cutoff_at']} · Rows: {res['row_count']}"
@@ -1560,6 +1633,10 @@ async def review_audit_event(
     ev = (await db.execute(select(AuditEvent).where(AuditEvent.id == event_id, AuditEvent.tenant_id == ctx.tenant_id))).scalar_one_or_none()
     if not ev:
         raise AppError(404, "NOT_FOUND", "Audit event not found.")
+    if ev.reviewed_by:
+        raise AppError(409, "INVALID_STATE", "This event was already reviewed.")
+    if ev.actor_ref == ctx.user.login_name:
+        raise AppError(403, "SELF_REVIEW_FORBIDDEN", "Someone else must review your own actions.")
     ev.reviewed_by = ctx.user.login_name
     await db.commit()
     return ok(serialize_model(ev))
@@ -1578,15 +1655,27 @@ async def list_imports(
     return await paginate_query(db, stmt, page, page_size)
 
 
+def _import_rows(rows: Any) -> list[Any]:
+    if not isinstance(rows, list) or len(rows) > 5000:
+        raise AppError(422, "INVALID_ROWS", "A batch is a list of at most 5000 rows.")
+    return rows
+
+
+def _digest(rows: list[Any]) -> str:
+    return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
+
+
 @router.post("/imports", status_code=201)
 async def create_staged_import(
     payload: dict[str, Any] = Body(...),
     ctx: CurrentUserContext = Depends(require_permission("rpt.imports:C")),
     db: AsyncSession = Depends(get_db),
 ):
-    rows = payload.get("rows") or payload.get("payload") or []
+    rows = _import_rows(payload.get("rows") or payload.get("payload"))
     btype = str(payload.get("batch_type") or "menu")
-    digest = str(payload.get("source_digest") or hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest())
+    if btype not in BATCH_TYPES:
+        raise AppError(422, "INVALID_BATCH_TYPE", f"The batch type is one of: {', '.join(BATCH_TYPES)}.")
+    digest = _digest(rows)
     doc_no = await next_document_number(db, ctx.tenant_id, "SYS", "IMP")
     imp = ImportBatch(
         tenant_id=ctx.tenant_id,
@@ -1628,8 +1717,9 @@ async def update_import_batch(
         raise AppError(409, "INVALID_STATE", "Only staged import batches can be edited.")
     check_row_version(imp, payload)
     if "rows" in payload:
-        imp.payload = payload["rows"]
+        imp.payload = _import_rows(payload["rows"])
         imp.row_count = len(imp.payload)
+        imp.source_digest = _digest(imp.payload)
     imp.row_version += 1
     await db.commit()
     return ok(serialize_model(imp))
@@ -1649,22 +1739,9 @@ async def validate_import_batch(
     if not imp:
         raise AppError(404, "NOT_FOUND", "Import batch not found.")
 
-    errs: list[dict[str, Any]] = []
-    known_ings = {i.sku for i in (await db.execute(select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id))).scalars().all()}
-
-    for idx, row in enumerate(imp.payload or []):
-        if imp.batch_type == "recipes":
-            for c in row.get("components", []):
-                c_sku = str(c.get("ingredient_sku") or "")
-                if c_sku not in known_ings:
-                    errs.append({"row": idx, "error": f"Missing ingredient SKU '{c_sku}'"})
-        elif imp.batch_type == "menu":
-            if not row.get("sku") or not row.get("label_en") or not row.get("label_km"):
-                errs.append({"row": idx, "error": "sku, label_en, and label_km are required"})
-        elif imp.batch_type == "inventory":
-            if not row.get("sku") or not row.get("base_unit"):
-                errs.append({"row": idx, "error": "sku and base_unit are required"})
-
+    if imp.status != "staged":
+        raise AppError(409, "INVALID_STATE", "Only a staged batch can be checked.")
+    errs = await validate_rows(db, ctx.tenant_id, imp.batch_type, imp.payload or [])
     imp.errors = len(errs)
     imp.validation_report = errs
     imp.status = "rejected" if errs else "validated"
@@ -1697,64 +1774,14 @@ async def commit_import_batch(
     if imp.status != "validated" or imp.errors > 0:
         raise AppError(409, "IMPORT_VALIDATION_FAILED", "Import batch has validation errors and cannot be committed (FR-133 / TS-063).")
 
-    default_station = (await db.execute(select(Station).where(Station.tenant_id == ctx.tenant_id))).scalars().first()
-    created_cnt = 0
-    updated_cnt = 0
-
-    for row in imp.payload or []:
-        if imp.batch_type == "menu":
-            sku = str(row["sku"]).strip().upper()
-            existing = (await db.execute(select(MenuItem).where(MenuItem.tenant_id == ctx.tenant_id, MenuItem.sku == sku))).scalar_one_or_none()
-            if existing:
-                existing.label_en = str(row["label_en"])
-                existing.label_km = str(row["label_km"])
-                existing.category = str(row.get("category") or existing.category)
-                updated_cnt += 1
-            else:
-                mi = MenuItem(
-                    tenant_id=ctx.tenant_id,
-                    created_by=ctx.user.id,
-                    sku=sku,
-                    category=str(row.get("category") or "Coffee"),
-                    label_en=str(row["label_en"]),
-                    label_km=str(row["label_km"]),
-                    station_id=uuid.UUID(str(row["station_id"])) if row.get("station_id") else default_station.id,
-                    active=True,
-                )
-                db.add(mi)
-                await db.flush()
-                if row.get("price") is not None:
-                    db.add(
-                        Variant(
-                            tenant_id=ctx.tenant_id,
-                            created_by=ctx.user.id,
-                            item_id=mi.id,
-                            size_code=str(row.get("size_code") or "STD"),
-                            price=Decimal(str(row["price"])),
-                            currency=str(row.get("currency") or "USD"),
-                            available=True,
-                        )
-                    )
-                created_cnt += 1
-        elif imp.batch_type == "inventory":
-            sku = str(row["sku"]).strip().upper()
-            existing = (await db.execute(select(Ingredient).where(Ingredient.tenant_id == ctx.tenant_id, Ingredient.sku == sku))).scalar_one_or_none()
-            if existing:
-                existing.name = str(row.get("name") or existing.name)
-                updated_cnt += 1
-            else:
-                db.add(
-                    Ingredient(
-                        tenant_id=ctx.tenant_id,
-                        created_by=ctx.user.id,
-                        sku=sku,
-                        name=str(row.get("name") or sku),
-                        base_unit=str(row["base_unit"]),
-                        reorder_level=q_qty(row.get("reorder_level", 0)),
-                        purchase_pack=q_qty(row.get("purchase_pack", 1)),
-                    )
-                )
-                created_cnt += 1
+    # The records may have changed since the batch was checked.
+    if await validate_rows(db, ctx.tenant_id, imp.batch_type, imp.payload):
+        raise AppError(409, "IMPORT_VALIDATION_FAILED", "The records this batch refers to have changed; stage it again.")
+    created_cnt, updated_cnt = await commit_rows(db, ctx.tenant_id, ctx.user.id, imp.batch_type, imp.payload)
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "IMPORT_COMMITTED", str(imp.id),
+        {"batch_type": imp.batch_type, "source_digest": imp.source_digest, "created": created_cnt, "existing": updated_cnt},
+    )
 
     imp.status = "committed"
     imp.row_version += 1
@@ -1805,6 +1832,15 @@ async def get_device_job(
     return ok(serialize_model(job))
 
 
+async def _device_job(db: AsyncSession, job_id: uuid.UUID) -> DeviceJob:
+    job = (await db.execute(select(DeviceJob).where(DeviceJob.id == job_id).with_for_update())).scalar_one_or_none()
+    if not job:
+        raise AppError(404, "NOT_FOUND", "Device job not found.")
+    if job.outcome == "acknowledged":
+        raise AppError(409, "INVALID_STATE", "The device already confirmed this output; use a reprint for another copy.")
+    return job
+
+
 @router.post("/device-jobs/{job_id}/dispatch")
 async def dispatch_device_job(
     job_id: uuid.UUID,
@@ -1813,18 +1849,24 @@ async def dispatch_device_job(
     ctx: CurrentUserContext = Depends(require_permission("rpt.device_jobs:M")),
     db: AsyncSession = Depends(get_db),
 ):
+    """
+    FR-135: without an outcome the job is handed to its device. The device bridge then reports what happened with
+    outcome "acknowledged" or "failed"; only that report marks the output as printed.
+    """
     cached = await check_idempotency(db, ctx.tenant_id, f"job_dispatch:{job_id}", idempotency_key, payload)
     if cached is not None:
         return cached
-    job = (await db.execute(select(DeviceJob).where(DeviceJob.id == job_id, DeviceJob.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not job:
-        raise AppError(404, "NOT_FOUND", "Device job not found.")
-    if payload.get("simulate_outage"):
-        job.outcome = "failed"
+    job = await _device_job(db, job_id)
+    outcome = payload.get("outcome")
+    if outcome is None:
+        if job.outcome != "queued":
+            raise AppError(409, "INVALID_STATE", "This output was already sent to the device; use retry to send it again.")
+        job.outcome = "sent"
+    elif outcome in {"acknowledged", "failed"}:
+        job.outcome = outcome
+        job.acknowledged_at = datetime.now(timezone.utc) if outcome == "acknowledged" else None
     else:
-        job.outcome = "acknowledged"
-        job.acknowledged_at = datetime.now(timezone.utc)
-    job.attempt_count += 1
+        raise AppError(422, "INVALID_OUTCOME", "A device reports 'acknowledged' or 'failed'.")
     job.row_version += 1
     res = ok(serialize_model(job))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"job_dispatch:{job_id}", idempotency_key, payload, res)
@@ -1841,18 +1883,15 @@ async def retry_device_job(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    API-RPT-018 / FR-054, FR-136 / AC-136 / TS-082:
-    Retry station or receipt output job preserving original document reference and creating ZERO extra recipe issues, charges, or cash entries!
+    API-RPT-018 / FR-054, FR-136 / AC-136 / TS-082: the same output once more, for the same document.
+    Nothing is issued, charged or booked again.
     """
     cached = await check_idempotency(db, ctx.tenant_id, f"job_retry:{job_id}", idempotency_key, payload)
     if cached is not None:
         return cached
-    job = (await db.execute(select(DeviceJob).where(DeviceJob.id == job_id, DeviceJob.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not job:
-        raise AppError(404, "NOT_FOUND", "Device job not found.")
+    job = await _device_job(db, job_id)
     job.attempt_count += 1
-    job.outcome = "acknowledged"
-    job.acknowledged_at = datetime.now(timezone.utc)
+    job.outcome = "queued"
     job.row_version += 1
     res = ok(serialize_model(job))
     await save_idempotency(db, ctx.tenant_id, ctx.user.id, f"job_retry:{job_id}", idempotency_key, payload, res)
@@ -1871,6 +1910,36 @@ async def device_job_history(
 
 # ─── Private Artifact Attachments (SEC-004, SEC-005, SEC-24) ───────────────
 
+# The record a file belongs to decides who may see or add it.
+ATTACHMENT_MODULES = {
+    "merchant_brand": "IAM",
+    "general": "IAM",
+    "menu_item": "MNU",
+    "check": "BIL",
+    "receipt": "BIL",
+    "refund": "PAY",
+    "goods_receipt": "PUR",
+    "purchase_order": "PUR",
+    "supplier": "PUR",
+    "waste": "CNT",
+    "count": "CNT",
+    "dispatch": "DLV",
+    "closing": "FIN",
+}
+
+
+def _may_open(att: Attachment, ctx: CurrentUserContext) -> bool:
+    in_outlet = att.outlet_id is None or att.outlet_id in ctx.scope_outlet_ids
+    module = ATTACHMENT_MODULES.get(att.entity_type, "IAM")
+    return in_outlet and (att.created_by == ctx.user.id or ctx.can(module, "view"))
+
+
+async def _attachment(db: AsyncSession, ctx: CurrentUserContext, att_id: uuid.UUID) -> Attachment:
+    att = (await db.execute(select(Attachment).where(Attachment.id == att_id))).scalar_one_or_none()
+    if not att or not _may_open(att, ctx):
+        raise AppError(404, "NOT_FOUND", "Attachment not found.")
+    return att
+
 @router.get("/attachments")
 async def list_attachments(
     entity_type: str | None = None,
@@ -1883,8 +1952,8 @@ async def list_attachments(
         stmt = stmt.where(Attachment.entity_type == entity_type)
     if entity_id:
         stmt = stmt.where(Attachment.entity_id == entity_id)
-    rows = (await db.execute(stmt.limit(50))).scalars().all()
-    return ok([serialize_model(r) for r in rows])
+    rows = (await db.execute(stmt.limit(200))).scalars().all()
+    return ok([serialize_model(r) for r in rows if _may_open(r, ctx)][:50])
 
 
 @router.post("/attachments", status_code=201)
@@ -1896,7 +1965,12 @@ async def upload_attachment(
     db: AsyncSession = Depends(get_db),
 ):
     """SEC-004 / SEC-24: Binary magic-byte header validation + MinIO S3 storage."""
-    raw = await file.read()
+    module = ATTACHMENT_MODULES.get(entity_type)
+    if module is None:
+        raise AppError(422, "INVALID_ENTITY_TYPE", "Files can only be added to a known kind of record.")
+    if not any(ctx.can(module, action) for action in ("create", "update", "execute")):
+        raise AppError(403, "PERMISSION_DENIED", "You cannot add files to this record.")
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
     _, content_type, sha256 = validate_upload_bytes(file.filename or "upload.bin", raw)
     object_key, minio_ok = store_object(entity_type, file.filename or "upload.bin", content_type, raw)
     att = Attachment(
@@ -1925,9 +1999,7 @@ async def get_attachment_presigned_url(
     db: AsyncSession = Depends(get_db),
 ):
     """SEC-005 / SEC-24: Issue a 15-minute (900s) AWS SigV4 presigned URL."""
-    att = (await db.execute(select(Attachment).where(Attachment.id == att_id, Attachment.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not att:
-        raise AppError(404, "NOT_FOUND", "Attachment not found.")
+    att = await _attachment(db, ctx, att_id)
     url = generate_presigned_download_url(att.object_key, att.filename, expires_seconds=900)
     return ok(
         {
@@ -1946,12 +2018,10 @@ async def download_attachment(
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    att = (await db.execute(select(Attachment).where(Attachment.id == att_id, Attachment.tenant_id == ctx.tenant_id))).scalar_one_or_none()
-    if not att:
-        raise AppError(404, "NOT_FOUND", "Attachment not found.")
+    att = await _attachment(db, ctx, att_id)
     data = read_object_bytes(att.object_key)
     return Response(
         content=data,
         media_type=att.content_type,
-        headers={"Content-Disposition": f'inline; filename="{att.filename}"'},
+        headers={"Content-Disposition": content_disposition(att.filename), "X-Content-Type-Options": "nosniff"},
     )

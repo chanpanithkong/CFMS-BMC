@@ -151,7 +151,7 @@ export default function SettingsWorkspacePage() {
         <StatCard
           label="Active Outlets"
           value={outlets.length}
-          subvalue={`Trading cutoff ${profile.trading_cutoff || "04:00"}`}
+          subvalue={`${tr("Trading cutoff")} ${profile.trading_cutoff || "04:00"}`}
           icon={Building2}
           tone="primary"
         />
@@ -171,8 +171,8 @@ export default function SettingsWorkspacePage() {
         />
         <StatCard
           label="Backup Status"
-          value={health?.integrations?.PG_BACKUP?.online ? "Protected" : "Ready"}
-          subvalue={`${health?.backups?.length || 0} saved backup(s)`}
+          value={health?.integrations?.PG_BACKUP?.online ? tr("Protected") : tr("Ready")}
+          subvalue={`${health?.backups?.length || 0} ${tr("saved backup(s)")}`}
           icon={Database}
           tone="success"
         />
