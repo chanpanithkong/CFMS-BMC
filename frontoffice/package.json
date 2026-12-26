@@ -1,0 +1,26 @@
+{
+  "name": "cfms-bmc-front-office",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --port 3001 --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start --port 3001 --hostname 0.0.0.0",
+    "lint": "tsc --noEmit && node scripts/check-khmer.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "^0.546.0",
+    "next": "^16.1.6",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.18",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.10",
+    "tailwindcss": "^4.1.18",
+    "typescript": "^5.8.2"
+  }
+}

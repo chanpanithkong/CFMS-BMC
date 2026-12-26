@@ -1863,7 +1863,8 @@ async def list_tickets(
     if station_id:
         stmt = stmt.where(Ticket.station_id == station_id)
     if status:
-        stmt = stmt.where(Ticket.status == status)
+        # One or several, for example status=queued,preparing
+        stmt = stmt.where(Ticket.status.in_(status.split(",")))
     res = await paginate_query(db, stmt, page, page_size)
     tids = [uuid.UUID(i["id"]) for i in res["items"]]
     if tids:

@@ -134,6 +134,22 @@ services:
       retries: 15
       start_period: 15s
 
+  # Tables, orders, kitchen queue and payments on tablets and phones, at /frontoffice
+  frontoffice:
+    build:
+      context: ./frontoffice
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_BASE_PATH: /frontoffice
+    container_name: cfms_frontoffice
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    # Reached through nginx only
+    expose:
+      - "3001"
+
   nginx:
     image: nginx:1.27-alpine
     container_name: cfms_nginx
@@ -142,6 +158,8 @@ services:
       backend:
         condition: service_healthy
       frontend:
+        condition: service_healthy
+      frontoffice:
         condition: service_healthy
     ports:
       - "${NGINX_PORT:-8081}:80"

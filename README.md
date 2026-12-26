@@ -33,12 +33,13 @@ CFMS-BMC/
 │       ├── app/                 # Executive dashboard, POS/KDS/Billing/Shift/Stock workspaces & 16 modules
 │       ├── components/          # AppShell, AuthProvider, custom UI primitives, 3-view RBAC Matrix
 │       └── lib/                 # API client, HID barcode hook, bilingual EN/KM dictionary (km.json)
+├── frontoffice/                 # Next.js 16 app for tablets and phones: tables, orders, kitchen queue, payments
 ├── nginx/
-│   ├── nginx.conf               # Local HTTP reverse proxy (:80 -> frontend:3000 & backend:8000)
+│   ├── nginx.conf               # Local HTTP reverse proxy (:80 -> frontend, frontoffice and backend)
 │   └── nginx.tls.conf           # Production TLS 1.2/1.3 + HSTS blueprint
 ├── docs/                        # SRS v1.0, TRACEABILITY.md and BUILD_PLAN.md
 ├── .env.example                 # Root Docker & application environment template
-└── docker-compose.yml           # postgres, pg_backup, minio, backend, frontend, nginx
+└── docker-compose.yml           # postgres, pg_backup, minio, backend, frontend, frontoffice, nginx
 ```
 
 ---
@@ -51,7 +52,7 @@ CFMS-BMC/
    ```
    Change the default secrets before any real use.
 
-2. **Build and start all 6 services:**
+2. **Build and start all 7 services:**
    ```bash
    docker compose up -d --build
    docker compose ps
@@ -62,6 +63,7 @@ CFMS-BMC/
    | Service | URL | Notes |
    |---|---|---|
    | **Web Application (nginx)** | http://localhost:8081 | The only entrance: UI, `/api/v1`, `/health/ready` and stored files |
+   | **Front office** | http://localhost:8081/frontoffice | For tablets and phones on the floor; see `frontoffice/README.md` |
    | **API documentation** | http://localhost:8081/docs | Swagger, for development; remove its block from `nginx/nginx.conf` on a public server |
    | **PostgreSQL 16** | `localhost:5433`, from this computer only | `cfms` / `cfms_secret` (DB: `cfms_bmc`) |
 
