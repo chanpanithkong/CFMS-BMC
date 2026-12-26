@@ -46,6 +46,7 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
     Recipe,
     UsageEvent,
 )
+from app.services.sold_out import is_sold_out
 from app.services.common import (
     compute_trading_date,
     convert_to_base_unit,
@@ -138,6 +139,7 @@ def price_from_books(books: list[PriceBook], variant: Variant, ts: datetime) -> 
 
 
 async def validate_item_channel_availability(
+    db: AsyncSession,
     menu_item: MenuItem,
     variant: Variant,
     outlet: Outlet,
@@ -149,6 +151,8 @@ async def validate_item_channel_availability(
         raise AppError(409, "ITEM_RETIRED", f"Menu item '{menu_item.label_en}' is retired and unavailable for new orders (FR-010).")
     if not variant.available:
         raise AppError(409, "VARIANT_SOLD_OUT", f"Size '{variant.size_code}' is currently sold out (FR-012).")
+    if await is_sold_out(db, outlet, menu_item, variant):
+        raise AppError(409, "VARIANT_SOLD_OUT", f"'{menu_item.label_en}' ({variant.size_code}) is sold out at {outlet.code} (FR-012).")
 
     avail = menu_item.availability or {}
     allowed_channels = avail.get("channels")

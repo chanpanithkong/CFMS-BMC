@@ -111,14 +111,15 @@ const openModals: HTMLElement[] = [];
 export function Modal({
   title,
   subtitle,
-  wide,
+  full,
   onClose,
   footer,
   children,
 }: {
   title: string;
   subtitle?: ReactNode;
-  wide?: boolean;
+  /** Covers the whole screen. */
+  full?: boolean;
   onClose: () => void;
   footer?: ReactNode;
   children: ReactNode;
@@ -162,7 +163,7 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-zinc-950/50 sm:p-4"
+      className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-zinc-950/50 ${full ? '' : 'sm:p-4'}`}
       onPointerDown={(e) => e.target === e.currentTarget && onClose()}
     >
       <div
@@ -171,7 +172,7 @@ export function Modal({
         aria-modal="true"
         aria-label={title}
         tabIndex={-1}
-        className={`pos-sheet w-full ${wide ? 'sm:max-w-2xl' : 'sm:max-w-lg'} max-h-[92dvh] flex flex-col bg-white rounded-t-2xl sm:rounded-2xl shadow-xl focus:outline-none`}
+        className={`pos-sheet w-full flex flex-col bg-white focus:outline-none ${full ? 'h-dvh' : 'sm:max-w-lg max-h-[92dvh] rounded-t-2xl sm:rounded-2xl shadow-xl'}`}
       >
         <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-zinc-200">
           <div className="min-w-0">

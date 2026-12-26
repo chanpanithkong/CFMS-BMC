@@ -2,19 +2,23 @@
 
 import { CheckCircle2, CircleAlert } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CustomerScreenModal } from '../components/CustomerScreenModal';
 import { DrawerModal } from '../components/DrawerModal';
 import { FloorView } from '../components/FloorView';
 import { KitchenView } from '../components/KitchenView';
-import { OrderView } from '../components/OrderView';
+import { currentOrder, OrderView } from '../components/OrderView';
 import { PaymentModal } from '../components/PaymentModal';
 import { CardPage, LockScreen, SignIn } from '../components/SignIn';
+import { PinModal } from '../components/PinModal';
+import { SoldOutModal } from '../components/SoldOutModal';
 import { TopBar, type View } from '../components/TopBar';
 import { Button, Notice } from '../components/ui/kit';
 import { api, ApiError } from '../lib/api';
 import { AppContext, type AppContextValue, type Target } from '../lib/app';
+import { useGuestScreen, type GuestPayment } from '../lib/guestScreen';
 import { useI18n } from '../lib/i18n';
 import { isPaid, orderStage } from '../lib/orders';
-import { useSession } from '../lib/session';
+import { SessionProvider, useSession } from '../lib/session';
 import type { Board, BoardOrder, MenuItem } from '../lib/types';
 import { Spinner } from '../lib/useBusy';
 
@@ -22,6 +26,14 @@ const POLL_MS = 5000;
 const MENU_MS = 60_000;
 
 export default function Page() {
+  return (
+    <SessionProvider>
+      <Staff />
+    </SessionProvider>
+  );
+}
+
+function Staff() {
   const { t } = useI18n();
   const { me, offline, locked, can, signOut, retry } = useSession();
 
@@ -79,6 +91,10 @@ function Workspace() {
   const [menu, setMenu] = useState<Record<string, MenuItem[]>>({});
   const [paying, setPaying] = useState<BoardOrder | null>(null);
   const [drawer, setDrawer] = useState(false);
+  const [pinOpen, setPinOpen] = useState(false);
+  const [soldOutOpen, setSoldOutOpen] = useState(false);
+  const [screenOpen, setScreenOpen] = useState(false);
+  const [payment, setPayment] = useState<GuestPayment | null>(null);
   const [toast, setToast] = useState<{ text: string; bad: boolean } | null>(null);
   const boardRef = useRef<Board | null>(null);
   const clockGap = useRef(0);
@@ -184,8 +200,24 @@ function Workspace() {
     setTarget(next);
     setView('order');
   }, []);
+  const openSoldOut = useCallback(() => setSoldOutOpen(true), []);
   const latest = useCallback(() => boardRef.current!, []);
   const pay = useCallback((id: string) => setPaying(boardRef.current?.orders.find((o) => o.id === id && o.check) ?? null), []);
+
+  // The board is newer than the menu, so an item that ran out or came back shows at the next look
+  const soldOutKey = board?.sold_out.join();
+  const liveMenu = useMemo(() => {
+    const gone = new Set(soldOutKey?.split(','));
+    return Object.fromEntries(
+      Object.entries(menu).map(([channel, items]) => [
+        channel,
+        items.map((i) => ({ ...i, variants: i.variants.map((v) => ({ ...v, available: (v.available || v.sold_out_here) && !gone.has(v.id) })) })),
+      ]),
+    );
+  }, [menu, soldOutKey]);
+
+  const guestOrder = paying?.id ?? (board && view === 'order' ? currentOrder(board, target)?.id : null) ?? null;
+  const guestScreen = useGuestScreen(board?.outlet.id, guestOrder, payment);
 
   if (!board) {
     return (
@@ -205,9 +237,11 @@ function Workspace() {
     else if (target.kind === 'table' && !board.tables.find((tb) => tb.id === target.tableId)?.session) setView('floor');
   };
 
-  const value: AppContextValue = { board, latest, now, refresh, menu, loadMenu, openOrder, pay, act };
+  const value: AppContextValue = { board, latest, now, refresh, menu: liveMenu, loadMenu, openOrder, pay, openSoldOut, showPayment: setPayment, act };
   return (
     <AppContext.Provider value={value}>
+      {/* The order screen fits the window on tablets: only the menu and the ticket scroll */}
+      <div className={view === 'order' ? 'md:h-dvh md:flex md:flex-col' : view === 'kitchen' ? 'min-h-dvh bg-[#09090b]' : ''}>
       <TopBar
         view={view}
         views={views}
@@ -216,19 +250,25 @@ function Workspace() {
         readyCount={board.orders.filter((o) => orderStage(o) === 'ready').length}
         onView={setView}
         onDrawer={() => setDrawer(true)}
+        onPin={() => setPinOpen(true)}
+        onCustomerScreen={() => setScreenOpen(true)}
       />
-      <div className={views.length > 1 ? 'pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0' : ''}>
+      <div className={`${views.length > 1 ? 'pb-[calc(64px+env(safe-area-inset-bottom))] md:pb-0' : ''} ${view === 'order' ? 'md:flex-1 md:min-h-0' : ''}`}>
         {view === 'floor' && <FloorView />}
         {view === 'order' && <OrderView target={target} />}
         {view === 'kitchen' && <KitchenView />}
       </div>
+      </div>
       {paying && <PaymentModal key={paying.id} order={paying} onClose={closePayment} onDrawer={() => setDrawer(true)} />}
       {drawer && <DrawerModal onClose={() => setDrawer(false)} />}
+      {soldOutOpen && <SoldOutModal onClose={() => setSoldOutOpen(false)} />}
+      {screenOpen && <CustomerScreenModal screenId={guestScreen.screenId} onLink={guestScreen.link} onClose={() => setScreenOpen(false)} />}
+      {pinOpen && <PinModal onClose={() => setPinOpen(false)} onDone={(text) => setToast({ text, bad: false })} />}
       {toast && (
         <div
           role={toast.bad ? 'alert' : 'status'}
           className={`pos-sheet fixed z-[60] left-1/2 -translate-x-1/2 top-20 w-max max-w-[min(92vw,32rem)] rounded-xl px-4 py-3 text-sm font-semibold shadow-lg flex items-center gap-2 text-white ${
-            toast.bad ? 'bg-red-700' : 'bg-zinc-900'
+            toast.bad ? 'bg-red-700' : 'bg-zinc-900 ring-1 ring-white/20'
           }`}
         >
           {toast.bad ? <CircleAlert className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />}

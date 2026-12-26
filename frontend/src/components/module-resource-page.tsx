@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Database, Eye, History, Plus, RefreshCw } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
+import { MenuPhoto } from "@/components/menu-photo";
 import {
   Badge,
   Button,
@@ -63,7 +64,7 @@ export interface ResourceConfig {
   subtitle: string;
   endpoint: string;
   createEndpoint?: string;
-  columns: { key: string; label: string; isMoney?: boolean; isStatus?: boolean }[];
+  columns: { key: string; label: string; isMoney?: boolean; isStatus?: boolean; isPhoto?: boolean }[];
   createFields?: FieldSpec[];
   /** Turns the form values into the request body when they do not map one to one. */
   toBody?: (values: Record<string, unknown>) => Record<string, unknown>;
@@ -193,6 +194,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
     subtitle: "Manage bilingual English and Khmer menu offerings, categories, preparation stations, and availability",
     endpoint: "/menu-items",
     columns: [
+      { key: "photo", label: "Photo", isPhoto: true },
       { key: "sku", label: "SKU" },
       { key: "category", label: "Category" },
       { key: "label_en", label: "English Name" },
@@ -207,7 +209,7 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "station_id", label: "Preparation Station", required: true, lookupEndpoint: "/stations", lookupLabelKey: "name" },
     ],
     rowActions: [
-      { label: "Publish", pathSuffix: "publish", tone: "success" },
+      { label: "Publish", pathSuffix: "publish", tone: "success", unlessSet: "active" },
       { label: "Retire", pathSuffix: "retire", tone: "danger" },
     ],
   },
@@ -1752,6 +1754,9 @@ export function ModuleResourceExplorer({
     );
   }
 
+  // The picture takes room, so long names wrap in such a list and the buttons stay in view
+  const hasPhotos = config.columns.some((c) => c.isPhoto);
+
   const canCreate = Boolean(config.createFields?.length) && (can(config.moduleCode, "create") || can(config.moduleCode, "execute"));
 
   const actionsFor = (row: any): ActionSpec[] =>
@@ -1847,7 +1852,7 @@ export function ModuleResourceExplorer({
                   <Th
                     key={col.key}
                     align={col.isMoney ? "right" : "left"}
-                    sortable
+                    sortable={!col.isPhoto}
                     sortDir={sortCol === col.key ? sortDir : null}
                     onSort={() => {
                       if (sortCol === col.key) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -1871,6 +1876,13 @@ export function ModuleResourceExplorer({
                   <tr key={row.id} className="hover:bg-muted/40">
                     {config.columns.map((col) => {
                       const raw = row[col.key];
+                      if (col.isPhoto) {
+                        return (
+                          <td key={col.key} className="py-2 pl-4 pr-0">
+                            <MenuPhoto item={row} onChanged={loadList} />
+                          </td>
+                        );
+                      }
                       if (col.isStatus) {
                         const statusText =
                           typeof raw === "boolean" ? (/active|enabled/.test(col.key) ? (raw ? "Active" : "Inactive") : raw ? "Yes" : "No") : String(raw ?? "—");
@@ -1890,7 +1902,7 @@ export function ModuleResourceExplorer({
                         );
                       }
                       return (
-                        <td key={col.key} className="khmer-safe max-w-[220px] truncate px-4 py-3 text-xs font-medium">
+                        <td key={col.key} className={`khmer-safe max-w-[220px] px-4 py-3 text-xs font-medium ${hasPhotos ? "" : "truncate"}`}>
                           {formatCellDisplay(raw)}
                         </td>
                       );
@@ -2033,7 +2045,7 @@ export function ModuleResourceExplorer({
               {Object.entries(inspected)
                 .filter(
                   ([k, v]) =>
-                    !["tenant_id", "row_version", "created_by", "updated_by", "password_hash", "totp_secret"].includes(k) &&
+                    !["tenant_id", "row_version", "created_by", "updated_by", "password_hash", "totp_secret", "photo"].includes(k) &&
                     v !== null &&
                     v !== undefined &&
                     v !== ""

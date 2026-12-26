@@ -14,6 +14,7 @@ import {
   Utensils,
 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
+import { menuPhotoUrl } from "@/components/menu-photo";
 import {
   Badge,
   Button,
@@ -459,6 +460,10 @@ export default function QuickSaleWorkspacePage() {
                   className="group flex min-h-[124px] flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-xs transition-all hover:border-primary hover:shadow-md disabled:opacity-45"
                 >
                   <div>
+                    {item.photo ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={menuPhotoUrl(item.photo)} alt="" loading="lazy" className="mb-3 h-28 w-full rounded-lg object-cover" />
+                    ) : null}
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono text-[11px] font-semibold text-muted-foreground">{item.sku}</span>
                       <Badge tone={item.station_code === "BAR" ? "info" : "warning"}>{item.station_code}</Badge>

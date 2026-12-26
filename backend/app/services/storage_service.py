@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,8 @@ from botocore.config import Config as BotoConfig
 
 from app.core.config import settings
 from app.core.exceptions import AppError
+
+logger = logging.getLogger("cfms.storage")
 
 ALLOWED_MIME_BY_EXT: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -124,6 +127,15 @@ def read_object_bytes(object_key: str) -> bytes:
         return resp["Body"].read()
     except Exception as exc:
         raise AppError(404, "ATTACHMENT_OBJECT_MISSING", "Stored artifact bytes could not be retrieved.") from exc
+
+
+def delete_object(object_key: str) -> None:
+    """Best effort: a file that stays behind does no harm, a failed request would."""
+    try:
+        (Path(settings.LOCAL_STORAGE_DIR) / object_key).unlink(missing_ok=True)
+        _get_s3_client(settings.MINIO_ENDPOINT).delete_object(Bucket=settings.MINIO_BUCKET, Key=object_key)
+    except Exception as exc:
+        logger.warning("Stored file %s could not be deleted: %s", object_key, exc)
 
 
 def generate_presigned_download_url(object_key: str, filename: str, expires_seconds: int = 900) -> str:

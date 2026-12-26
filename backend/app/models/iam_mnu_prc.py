@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import uuid
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -182,6 +182,8 @@ class Outlet(Base, MasterMixin):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     counter_service_policy: Mapped[str] = mapped_column(String(24), nullable=False, default="prepay")
     table_service_policy: Mapped[str] = mapped_column(String(24), nullable=False, default="postpay")
+    # Name of the picture with the KHQR code of this outlet, shown to guests who pay
+    khqr_picture: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class Terminal(Base, MasterMixin):
@@ -217,6 +219,43 @@ class User(Base, MasterMixin):
     disable_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
+class UserPin(Base, MasterMixin):
+    """The PIN of one person for quick sign-in. Kept apart from users, so it is never sent with a user record."""
+
+    __tablename__ = "user_pins"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("users.id"), nullable=False, unique=True)
+    pin_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class PinDevice(Base, LedgerMixin):
+    """One person on one shared device. The row exists only after that person used the password there."""
+
+    __tablename__ = "pin_devices"
+    __table_args__ = (UniqueConstraint("device_hash", "user_id", name="uq_pin_device_user"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True)
+    device_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
+class CustomerScreen(Base, LedgerMixin):
+    """A display that faces the guest. It has no account: its token only reads what the till shows on it."""
+
+    __tablename__ = "customer_screens"
+
+    outlet_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("outlets.id"), nullable=False, index=True)
+    # The code is used once; the token takes its place
+    code_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    code_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    order_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    check_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    method: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    shown_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class Grant(Base, MasterMixin):
     __tablename__ = "grants"
 
@@ -243,6 +282,8 @@ class MenuItem(Base, MasterMixin):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     category_sort: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     availability: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    # Name of the picture, shown at /api/v1/menu-photos/{photo}
+    photo: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class Variant(Base, MasterMixin):
@@ -257,6 +298,18 @@ class Variant(Base, MasterMixin):
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="USD")
     barcode: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class OutletSoldOut(Base, LedgerMixin):
+    """A size that ran out at one outlet. The other outlets keep selling it."""
+
+    __tablename__ = "outlet_sold_out"
+    __table_args__ = (UniqueConstraint("outlet_id", "variant_id", name="uq_outlet_sold_out"),)
+
+    outlet_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("outlets.id"), nullable=False)
+    variant_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("variants.id"), nullable=False)
+    # The last trading day it counts for; empty means until somebody switches it back on
+    business_date: Mapped[date | None] = mapped_column(Date, nullable=True)
 
 
 class ModifierGroup(Base, MasterMixin):

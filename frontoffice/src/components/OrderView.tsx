@@ -1,10 +1,11 @@
 'use client';
 
-import { ChevronDown, ChevronUp, Minus, Plus, Receipt, Search, Send, ShoppingBag, SlidersHorizontal, Trash2, UtensilsCrossed } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Ban, ChevronDown, ChevronUp, Minus, Plus, Receipt, Search, Send, ShoppingBag, SlidersHorizontal, Trash2, UtensilsCrossed } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { canSend, sendOrder } from '../lib/actions';
-import { newKey, patch, post } from '../lib/api';
+import { newKey, patch, photoUrl, post } from '../lib/api';
 import { useApp, type Target } from '../lib/app';
+import { categoryColor, type CategoryColor } from '../lib/colors';
 import { money } from '../lib/currency';
 import { useI18n } from '../lib/i18n';
 import { has, isEditable, isPaid, itemCount, LINE_NAMES, mustPayFirst, orderName, quantityText, tableOrders } from '../lib/orders';
@@ -18,7 +19,7 @@ import { Button, Choice, Empty, iconButton, inputClass, Modal, Notice } from './
 const targetKey = (t: Target) => (t.kind === 'table' ? t.tableId : t.kind === 'order' ? t.orderId : 'takeaway');
 
 /** The order that new items go to. A table gets a new one when its last bill is split or paid. */
-function currentOrder(board: Board, target: Target): BoardOrder | undefined {
+export function currentOrder(board: Board, target: Target): BoardOrder | undefined {
   if (target.kind === 'order') return board.orders.find((o) => o.id === target.orderId);
   if (target.kind === 'takeaway') return undefined;
   const table = board.tables.find((tb) => tb.id === target.tableId);
@@ -26,7 +27,7 @@ function currentOrder(board: Board, target: Target): BoardOrder | undefined {
 }
 
 export function OrderView({ target }: { target: Target }) {
-  const { board, latest, menu, loadMenu, openOrder, act, pay } = useApp();
+  const { board, latest, menu, loadMenu, openOrder, act, pay, openSoldOut } = useApp();
   const { t, pick } = useI18n();
   const { can } = useSession();
   const { run, is } = useBusy();
@@ -168,32 +169,39 @@ export function OrderView({ target }: { target: Target }) {
     (i) => (words ? `${i.label_en} ${i.label_km} ${i.sku}`.toLowerCase().includes(words) : category === 'all' || i.category === category),
   );
 
+  // Without any picture the tiles stay low, so more of the menu fits
+  const photos = (items ?? []).some((i) => i.photo);
+
   const otherOrders = table ? tableOrders(table, board.orders).filter((o) => o.id !== order?.id) : [];
   const title = table?.label ?? (order ? orderName(order) : t('New takeaway'));
 
+  const prepay = (order ? order.service_policy : channel === 'dine_in' ? board.outlet.table_service_policy : board.outlet.counter_service_policy) === 'prepay';
+  const balance = order?.check?.balance ?? 0;
+  const action = '!min-h-[60px] !text-lg flex-1 !px-3';
+
   const ticket = (
-    <div className="flex flex-col min-h-0 h-full">
-      <div className="px-5 py-4 border-b border-zinc-200 flex items-center justify-between gap-3">
-        <div>
-          <h2 className="font-mono text-lg font-bold">{title}</h2>
-          <p className="text-xs text-zinc-500">{order ? order.doc_no : t('No items yet')}</p>
+    <div className="flex-1 flex flex-col min-h-0">
+      <div className="px-4 py-3 border-b border-zinc-200 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="text-xl font-bold truncate">{title}</h2>
+          <p className="text-xs text-zinc-500 truncate">{order ? [order.doc_no, order.guest_note].filter(Boolean).join(' · ') : t('No items yet')}</p>
         </div>
         {waiting > 0 && <Spinner className="w-5 h-5 text-brand-700" />}
-        <button type="button" className={`${iconButton} lg:!hidden`} onClick={() => setTicketOpen(false)} title={t('Back to menu')} aria-label={t('Back to menu')}>
+        <button type="button" className={`${iconButton} md:!hidden`} onClick={() => setTicketOpen(false)} title={t('Back to menu')} aria-label={t('Back to menu')}>
           <ChevronDown className="w-4 h-4" />
         </button>
       </div>
-      <div className="flex-1 min-h-0 overflow-y-auto px-5 py-3 space-y-4">
-        {order?.guest_note && <p className="text-sm font-semibold">{order.guest_note}</p>}
+      <TicketBody lines={order?.lines.length ?? 0}>
         {order && !isEditable(order) && (
           <Notice>{t(isPaid(order) ? 'This bill is already paid.' : 'The bill is split. Undo the split before changing items.')}</Notice>
         )}
         {order ? (
-          <ul className="divide-y divide-zinc-100">
+          <ul className="divide-y divide-zinc-200">
             {order.lines.map((l) => (
               <TicketLine
                 key={l.id}
                 line={l}
+                soldOut={board.sold_out.includes(l.variant_id)}
                 currency={currency}
                 editable={isEditable(order)}
                 onChange={(by) => change(l, by)}
@@ -202,7 +210,7 @@ export function OrderView({ target }: { target: Target }) {
             ))}
           </ul>
         ) : (
-          <p className="py-8 text-center text-sm text-zinc-500">{t('Tap an item on the menu to add it.')}</p>
+          <p className="py-16 text-center text-sm text-zinc-500">{t('Tap an item on the menu to add it.')}</p>
         )}
         {otherOrders.map((o) => (
           <div key={o.id} className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-sm space-y-1">
@@ -218,51 +226,52 @@ export function OrderView({ target }: { target: Target }) {
             )}
           </div>
         ))}
-      </div>
-      {order && (
-        <div className="px-5 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-zinc-200 space-y-3">
-          {order.check && order.check.discount > 0 && (
+      </TicketBody>
+      <div className="px-4 pt-3 pb-[max(1rem,env(safe-area-inset-bottom))] border-t-2 border-zinc-200 bg-zinc-50 space-y-3">
+        <div>
+          {order?.check && order.check.discount > 0 && (
             <div className="flex justify-between text-sm text-zinc-600">
               <span>{t('Discount')}</span>
               <span className="font-mono tabular-nums">{money(-order.check.discount, currency)}</span>
             </div>
           )}
-          {order.check && (
-            <div className="flex items-baseline justify-between">
-              <span className="text-sm text-zinc-600">{t(isPaid(order) ? 'Paid' : order.check.paid > 0 ? 'Still to pay' : 'Total')}</span>
-              <span className="font-mono text-2xl font-bold tabular-nums">{money(isPaid(order) ? order.check.total : order.check.balance, currency)}</span>
-            </div>
-          )}
-          {mustPayFirst(order) && !canPay && has(order, 'unsent') && (
-            <Notice>{t('The cashier takes the payment first. Then the order goes to the kitchen.')}</Notice>
-          )}
-          <div className="flex gap-2">
-            {canSend(order) && (
-              <Button
-                big
-                className="flex-1"
-                busy={is('send')}
-                disabled={waiting > 0}
-                onClick={() => void run('send', 'send', () => act(() => sendOrder(order.id), t('{order} sent to the kitchen', { order: title })))}
-              >
-                <Send className="w-4 h-4" /> {t('Send to kitchen')}
-              </Button>
-            )}
-            {canPay && (order.check?.balance ?? 0) > 0 && (
-              <Button big tone={canSend(order) ? 'outline' : 'primary'} className={canSend(order) ? '' : 'flex-1'} disabled={waiting > 0} onClick={() => pay(order.id)}>
-                <Receipt className="w-4 h-4" /> {t(mustPayFirst(order) && has(order, 'unsent') ? 'Pay and send' : 'Pay')}
-              </Button>
-            )}
+          <div className="flex items-baseline justify-between">
+            <span className="text-base font-semibold text-zinc-700">{t(order && isPaid(order) ? 'Paid' : (order?.check?.paid ?? 0) > 0 ? 'Still to pay' : 'Total')}</span>
+            <span className="font-mono text-3xl font-bold tabular-nums">{money(order && isPaid(order) ? order.check!.total : balance, currency)}</span>
           </div>
         </div>
-      )}
+        {order && mustPayFirst(order) && !canPay && has(order, 'unsent') && <Notice>{t('The cashier takes the payment first. Then the order goes to the kitchen.')}</Notice>}
+        <div className="flex gap-2">
+          {(!prepay || (order && canSend(order))) && (
+            <Button
+              big
+              className={action}
+              busy={is('send')}
+              disabled={waiting > 0 || !order || !canSend(order)}
+              onClick={() => order && void run('send', 'send', () => act(() => sendOrder(order.id), t('{order} sent to the kitchen', { order: title })))}
+            >
+              <Send className="w-5 h-5" /> {t('Send')}
+            </Button>
+          )}
+          {canPay && (
+            <Button
+              big
+              className={`${action} !bg-emerald-700 hover:!bg-emerald-800 disabled:!bg-zinc-300`}
+              disabled={waiting > 0 || balance <= 0}
+              onClick={() => order && pay(order.id)}
+            >
+              <Receipt className="w-5 h-5" /> {t(prepay ? 'Pay and send' : 'Pay')}
+            </Button>
+          )}
+        </div>
+      </div>
     </div>
   );
 
   return (
-    <main className="max-w-[1600px] mx-auto px-3 sm:px-6 py-4 sm:py-5 grid lg:grid-cols-12 gap-5 items-start pb-20 lg:pb-5">
-      <section className="lg:col-span-8 min-w-0 space-y-4">
-        <div className="bg-white border border-zinc-200 rounded-2xl p-3.5 shadow-2xs space-y-3">
+    <main className="md:h-full md:flex">
+      <section className="flex-1 min-w-0 md:overflow-y-auto px-3 sm:px-4 pb-24 md:pb-6">
+        <div className="[@media(min-height:600px)]:sticky top-[61px] md:top-0 z-20 -mx-3 sm:-mx-4 px-3 sm:px-4 pt-3 pb-3 bg-[var(--pos-bg)] space-y-2.5">
           <div className="flex flex-wrap items-center gap-2">
             {can('FLR') && (
               <Choice
@@ -280,7 +289,7 @@ export function OrderView({ target }: { target: Target }) {
             )}
             {table && (
               <DropdownMenu>
-                <DropdownMenuTrigger title={t('Table')} className={`${iconButton} font-mono font-bold text-sm`}>
+                <DropdownMenuTrigger title={t('Table')} className={`${iconButton} !min-h-[46px] font-bold text-base`}>
                   {table.label} <ChevronDown className="w-4 h-4 text-zinc-400" />
                 </DropdownMenuTrigger>
                 <DropdownMenuContent>
@@ -293,11 +302,21 @@ export function OrderView({ target }: { target: Target }) {
               </DropdownMenu>
             )}
             {target.kind === 'order' && order && (
-              <Button tone="soft" onClick={() => openOrder({ kind: 'takeaway' })}>
-                <ShoppingBag className="w-4 h-4" /> {t('New takeaway')}
+              <Button tone="outline" className="min-h-[46px]" onClick={() => openOrder({ kind: 'takeaway' })}>
+                <Plus className="w-4 h-4" /> {t('New takeaway')}
               </Button>
             )}
-            <label className="relative flex-1 min-w-[180px]">
+            {target.kind === 'takeaway' && (
+              <input
+                aria-label={t('Guest name or phone')}
+                placeholder={t('Guest name or phone (optional)')}
+                maxLength={120}
+                value={guestNote}
+                onChange={(e) => setGuestNote(e.target.value)}
+                className={`${inputClass} !w-auto flex-1 min-w-[180px]`}
+              />
+            )}
+            <label className="relative flex-1 min-w-[150px]">
               <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
@@ -308,33 +327,45 @@ export function OrderView({ target }: { target: Target }) {
                 className={`${inputClass} pl-9`}
               />
             </label>
+            <button type="button" onClick={openSoldOut} title={t('Mark sold out items')} aria-label={t('Mark sold out items')} className={`${iconButton} !min-h-[46px] font-semibold text-sm`}>
+              <Ban className="w-4 h-4 text-red-700" />
+              <span className="hidden sm:inline">{t('Sold out')}</span>
+            </button>
           </div>
-          {target.kind === 'takeaway' && (
-            <input
-              aria-label={t('Guest name or phone')}
-              placeholder={t('Guest name or phone (optional)')}
-              maxLength={120}
-              value={guestNote}
-              onChange={(e) => setGuestNote(e.target.value)}
-              className={inputClass}
-            />
-          )}
           {seatNumbers.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-xs font-medium text-zinc-500 mr-1">{t('Seat')}</span>
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <span className="text-sm font-medium text-zinc-600 mr-1">{t('Seat')}</span>
               {[0, ...seatNumbers].map((n) => (
                 <button
                   key={n}
                   type="button"
                   aria-pressed={seat === n}
                   onClick={() => setSeat(n)}
-                  className={`min-w-[40px] min-h-[38px] px-2.5 rounded-lg text-xs font-semibold tabular-nums ${
-                    seat === n ? 'bg-brand-900 text-white' : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200'
+                  className={`min-w-[44px] min-h-[42px] px-3 rounded-lg text-sm font-semibold tabular-nums shrink-0 ${
+                    seat === n ? 'bg-zinc-900 text-white' : 'bg-white border border-zinc-200 text-zinc-700'
                   }`}
                 >
                   {n || t('Shared')}
                 </button>
               ))}
+            </div>
+          )}
+          {!words && !blocked && (
+            <div className="flex gap-2 overflow-x-auto no-scrollbar sm:grid sm:grid-cols-[repeat(auto-fit,minmax(104px,1fr))]" role="group" aria-label={t('Categories')}>
+              {['all', ...categories].map((c) => {
+                const color = c === 'all' ? { solid: 'bg-zinc-900 text-white', soft: 'bg-zinc-200 text-zinc-900' } : categoryColor(c, categories);
+                return (
+                  <button
+                    key={c}
+                    type="button"
+                    aria-pressed={c === category}
+                    onClick={() => setCategory(c)}
+                    className={`min-h-[52px] min-w-[84px] shrink-0 px-3 rounded-xl text-base font-bold whitespace-nowrap transition-colors ${c === category ? color.solid : color.soft}`}
+                  >
+                    {t(c === 'all' ? 'All' : c)}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -344,62 +375,37 @@ export function OrderView({ target }: { target: Target }) {
         ) : finished ? (
           <div className="space-y-3">
             <Empty icon={<ShoppingBag className="w-6 h-6" />} title={t('This order is finished')} />
-            <Button className="w-full" onClick={() => openOrder({ kind: 'takeaway' })}>
+            <Button big className="w-full" onClick={() => openOrder({ kind: 'takeaway' })}>
               {t('New takeaway')}
             </Button>
           </div>
+        ) : !items ? (
+          <div className="py-16 flex justify-center">
+            <Spinner className="w-6 h-6 text-brand-700" />
+          </div>
+        ) : shown.length ? (
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(148px,1fr))] gap-2.5">
+            {shown.map((item) => (
+              <MenuCard
+                key={item.id}
+                item={item}
+                photos={photos}
+                currency={currency}
+                color={categoryColor(item.category, categories)}
+                disabled={blocked}
+                count={order ? itemCount(order.lines.filter((l) => l.state === 'unsent' && item.variants.some((v) => v.id === l.variant_id))) : 0}
+                onTap={() => tap(item)}
+                onCustomize={() => setCustomizing(item)}
+              />
+            ))}
+          </div>
         ) : (
-          <>
-            {!words && (
-              <div className="flex gap-1.5 overflow-x-auto no-scrollbar -mx-3 px-3 sm:mx-0 sm:px-0 sm:flex-wrap" role="group" aria-label={t('Categories')}>
-                {['all', ...categories].map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    aria-pressed={c === category}
-                    onClick={() => setCategory(c)}
-                    className={`min-h-[42px] px-3.5 rounded-xl border text-sm font-medium whitespace-nowrap inline-flex items-center gap-2 ${
-                      c === category ? 'bg-brand-900 text-white border-brand-900' : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
-                    }`}
-                  >
-                    {t(c === 'all' ? 'All' : c)}
-                    <span className={`text-[11px] tabular-nums ${c === category ? 'text-white/80' : 'text-zinc-500'}`}>
-                      {c === 'all' ? items?.length : items?.filter((i) => i.category === c).length}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-            {!items ? (
-              <div className="py-16 flex justify-center">
-                <Spinner className="w-6 h-6 text-brand-700" />
-              </div>
-            ) : shown.length ? (
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                {shown.map((item) => (
-                  <MenuCard
-                    key={item.id}
-                    item={item}
-                    currency={currency}
-                    disabled={blocked}
-                    count={order ? itemCount(order.lines.filter((l) => l.state === 'unsent' && item.variants.some((v) => v.id === l.variant_id))) : 0}
-                    onTap={() => tap(item)}
-                    onCustomize={() => setCustomizing(item)}
-                  />
-                ))}
-              </div>
-            ) : (
-              <Empty icon={<Search className="w-6 h-6" />} title={t('Nothing found')} />
-            )}
-          </>
+          <Empty icon={<Search className="w-6 h-6" />} title={t('Nothing found')} />
         )}
       </section>
 
-      <aside
-        aria-label={t('Order')}
-        className="hidden lg:block lg:col-span-4 bg-white border border-zinc-200 rounded-2xl shadow-xs sticky top-20 max-h-[calc(100dvh-6.5rem)] overflow-hidden"
-      >
-        <div className="flex flex-col max-h-[calc(100dvh-6.5rem)]">{ticket}</div>
+      <aside aria-label={t('Order')} className="hidden md:flex w-[320px] lg:w-[380px] shrink-0 bg-white border-l border-zinc-200">
+        {ticket}
       </aside>
 
       {/* Phones: a bar with the total that opens the order */}
@@ -407,20 +413,20 @@ export function OrderView({ target }: { target: Target }) {
         <button
           type="button"
           onClick={() => setTicketOpen(true)}
-          className="lg:hidden fixed inset-x-3 bottom-[calc(66px+env(safe-area-inset-bottom))] md:bottom-4 z-30 min-h-[54px] px-4 rounded-2xl bg-brand-900 text-white font-semibold shadow-lg flex items-center justify-between"
+          className="md:hidden fixed inset-x-3 bottom-[calc(66px+env(safe-area-inset-bottom))] z-30 min-h-[60px] px-4 rounded-2xl bg-brand-900 text-white text-base font-bold shadow-lg flex items-center justify-between"
         >
           <span className="inline-flex items-center gap-2">
-            <ChevronUp className="w-4 h-4" /> {title} · {t('{count} items', { count: quantityText(itemCount(order.lines)) })}
+            <ChevronUp className="w-5 h-5" /> {title} · {t('{count} items', { count: quantityText(itemCount(order.lines)) })}
           </span>
-          <span className="inline-flex items-center gap-2 font-mono tabular-nums">
+          <span className="inline-flex items-center gap-2 font-mono text-lg tabular-nums">
             {waiting > 0 && <Spinner />}
             {order.check && money(order.check.balance, currency)}
           </span>
         </button>
       )}
       {ticketOpen && (
-        <div className="lg:hidden fixed inset-0 z-40 flex items-end bg-zinc-950/40" onClick={(e) => e.target === e.currentTarget && setTicketOpen(false)}>
-          <div role="dialog" aria-label={title} className="pos-sheet w-full max-h-[88dvh] bg-white rounded-t-2xl overflow-hidden flex flex-col">
+        <div className="md:hidden fixed inset-0 z-40 flex items-end bg-zinc-950/40" onClick={(e) => e.target === e.currentTarget && setTicketOpen(false)}>
+          <div role="dialog" aria-label={title} className="pos-sheet w-full h-[92dvh] bg-white rounded-t-2xl overflow-hidden flex">
             {ticket}
           </div>
         </div>
@@ -451,16 +457,35 @@ export function OrderView({ target }: { target: Target }) {
   );
 }
 
+/** The list of the ticket. A new item at the end is scrolled into view. */
+function TicketBody({ lines, children }: { lines: number; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const before = useRef(lines);
+  useEffect(() => {
+    if (lines > before.current) box.current?.scrollTo({ top: box.current.scrollHeight });
+    before.current = lines;
+  }, [lines]);
+  return (
+    <div ref={box} className="flex-1 min-h-0 overflow-y-auto px-4 py-1 space-y-3">
+      {children}
+    </div>
+  );
+}
+
 function MenuCard({
   item,
+  photos,
   currency,
+  color,
   disabled,
   count,
   onTap,
   onCustomize,
 }: {
   item: MenuItem;
+  photos: boolean;
   currency: string;
+  color: CategoryColor;
   disabled: boolean;
   count: number;
   onTap: () => void;
@@ -470,53 +495,75 @@ function MenuCard({
   const prices = item.variants.map((v) => v.effective_price);
   const soldOut = !item.variants.some((v) => v.available);
   const off = disabled || soldOut;
+  const [broken, setBroken] = useState<string | null>(null);
+  const name = pick(item.label_en, item.label_km);
   return (
-    <article className={`relative bg-white border border-zinc-200 rounded-2xl shadow-2xs flex flex-col ${off ? 'opacity-60' : 'hover:border-zinc-400'}`}>
-      <button type="button" disabled={off} onClick={onTap} className="flex-1 text-left p-3.5 pb-2 flex flex-col gap-1 rounded-2xl disabled:cursor-not-allowed">
-        <span className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-          <span>{t(item.category)}</span>
-          {count > 0 && (
-            <span className="min-w-[22px] h-[22px] px-1.5 rounded-full bg-brand-900 text-white font-bold inline-flex items-center justify-center tabular-nums">{quantityText(count)}</span>
+    <article className={`relative rounded-xl overflow-hidden flex ${color.soft} ${off ? 'opacity-50 grayscale' : 'active:brightness-95'}`}>
+      <span aria-hidden="true" className={`w-2 shrink-0 ${color.solid}`} />
+      <button type="button" disabled={off} onClick={onTap} className="flex-1 min-w-0 min-h-[112px] text-left flex flex-col disabled:cursor-not-allowed">
+        {photos &&
+          (item.photo && item.photo !== broken ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={photoUrl(item.photo)} alt="" loading="lazy" draggable={false} onError={() => setBroken(item.photo)} className="w-full aspect-[16/10] object-cover" />
+          ) : (
+            <span className="w-full aspect-[16/10] flex items-center justify-center bg-white/40">
+              <UtensilsCrossed className="w-7 h-7 opacity-40" />
+            </span>
+          ))}
+        <span className="flex-1 w-full p-3 flex flex-col justify-between gap-2">
+        <span>
+          <span className={`block text-base font-bold leading-tight line-clamp-2 ${count > 0 && !photos ? 'pr-7' : ''}`}>{name}</span>
+          <span className="block mt-0.5 text-xs opacity-70 line-clamp-1" lang={lang === 'km' ? 'en' : 'km'}>
+            {lang === 'km' ? item.label_en : item.label_km}
+          </span>
+        </span>
+        <span className="text-base font-bold tabular-nums">
+          {soldOut ? (
+            t('Sold out')
+          ) : (
+            <>
+              {Math.min(...prices) !== Math.max(...prices) && <span className="text-xs font-medium">{t('from')} </span>}
+              {money(Math.min(...prices), currency)}
+            </>
           )}
         </span>
-        <span className="text-sm sm:text-base font-semibold text-zinc-950 leading-snug">{pick(item.label_en, item.label_km)}</span>
-        <span className="text-xs text-zinc-500 line-clamp-1" lang={lang === 'km' ? 'en' : 'km'}>
-          {lang === 'km' ? item.label_en : item.label_km}
         </span>
       </button>
-      <div className="px-3.5 pb-3 flex items-end justify-between gap-2">
-        <span>
-          <span className="block font-mono font-bold text-sm tabular-nums">
-            {Math.min(...prices) !== Math.max(...prices) && <span className="font-sans text-xs font-medium text-zinc-500">{t('from')} </span>}
-            {money(Math.min(...prices), currency)}
-          </span>
-          <span className="block text-[11px] text-zinc-500">
-            {soldOut ? <span className="font-semibold text-red-700">{t('Sold out')}</span> : item.variants.length > 1 ? t('{count} sizes', { count: item.variants.length }) : ' '}
-          </span>
+      {count > 0 && (
+        <span className={`absolute top-2 right-2 min-w-[28px] h-7 px-1.5 rounded-full text-sm font-bold inline-flex items-center justify-center tabular-nums pointer-events-none ${color.solid}`}>
+          {quantityText(count)}
         </span>
-        <button type="button" disabled={off} onClick={onCustomize} title={t('Options and note')} aria-label={`${t('Options and note')}: ${pick(item.label_en, item.label_km)}`} className={iconButton}>
-          <SlidersHorizontal className="w-4 h-4" />
-        </button>
-      </div>
+      )}
+      <button
+        type="button"
+        disabled={off}
+        onClick={onCustomize}
+        title={t('Options and note')}
+        aria-label={`${t('Options and note')}: ${name}`}
+        className="absolute bottom-0 right-0 w-12 h-12 inline-flex items-center justify-center opacity-70 hover:opacity-100"
+      >
+        <SlidersHorizontal className="w-5 h-5" />
+      </button>
     </article>
   );
 }
 
-function TicketLine({ line, currency, editable, onChange, onRemove }: { line: BoardLine; currency: string; editable: boolean; onChange: (by: number) => void; onRemove: () => void }) {
+function TicketLine({ line, soldOut, currency, editable, onChange, onRemove }: { line: BoardLine; soldOut: boolean; currency: string; editable: boolean; onChange: (by: number) => void; onRemove: () => void }) {
   const { t, pick } = useI18n();
   const { can } = useSession();
   const unsent = line.state === 'unsent';
   const name = pick(line.label_en, line.label_km);
   const mayEdit = editable && can('ORD', 'execute');
-  const small = 'w-10 h-10 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 inline-flex items-center justify-center text-zinc-800 disabled:opacity-40';
+  const small = 'w-11 h-11 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 inline-flex items-center justify-center text-zinc-800 disabled:opacity-40';
   return (
     <li className="py-3 space-y-2">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-sm font-semibold">
+          <p className="text-base font-semibold leading-snug">
             {!unsent && <span className="font-mono text-xs text-zinc-500 mr-1.5">{quantityText(line.quantity)}×</span>}
             {name} <span className="font-normal text-zinc-500 text-xs">{line.size_code}</span>
           </p>
+          {unsent && soldOut && <p className="text-xs font-semibold text-red-700">{t('Sold out. Ask the kitchen before you send it.')}</p>}
           {line.options.length > 0 && <p className="text-xs text-zinc-600">{line.options.map((o) => pick(o.label_en, o.label_km)).join(', ')}</p>}
           {(line.note || line.dietary_flagged) && (
             <p className={`text-xs ${line.dietary_flagged ? 'font-semibold text-red-700' : 'text-amber-800'}`}>
@@ -531,9 +578,14 @@ function TicketLine({ line, currency, editable, onChange, onRemove }: { line: Bo
           )}
         </div>
         <div className="text-right shrink-0">
-          {line.amount !== undefined && <p className="font-mono text-sm font-semibold tabular-nums">{line.is_comp ? t('Free of charge') : money(line.amount, currency)}</p>}
-          {!unsent && <p className="text-[11px] text-zinc-500">{t(LINE_NAMES[line.state])}</p>}
+          {line.amount !== undefined && <p className="font-mono text-base font-semibold tabular-nums">{line.is_comp ? t('Free of charge') : money(line.amount, currency)}</p>}
+          {!unsent && <p className="text-xs text-zinc-500">{t(LINE_NAMES[line.state])}</p>}
         </div>
+        {mayEdit && !unsent && line.state !== 'served' && (
+          <button type="button" className={`${small} text-red-700 shrink-0`} title={t('Remove')} aria-label={`${t('Remove')}: ${name}`} onClick={onRemove}>
+            <Trash2 className="w-4 h-4" />
+          </button>
+        )}
       </div>
       {mayEdit && unsent && (
         <div className="flex items-center justify-between">
@@ -541,7 +593,7 @@ function TicketLine({ line, currency, editable, onChange, onRemove }: { line: Bo
             <button type="button" className={small} disabled={line.quantity <= 1} aria-label={`${t('Less')}: ${name}`} onClick={() => onChange(-1)}>
               <Minus className="w-4 h-4" />
             </button>
-            <span className="w-8 text-center font-mono font-semibold tabular-nums">{quantityText(line.quantity)}</span>
+            <span className="w-9 text-center font-mono text-lg font-bold tabular-nums">{quantityText(line.quantity)}</span>
             <button type="button" className={small} aria-label={`${t('More')}: ${name}`} onClick={() => onChange(1)}>
               <Plus className="w-4 h-4" />
             </button>
@@ -550,11 +602,6 @@ function TicketLine({ line, currency, editable, onChange, onRemove }: { line: Bo
             <Trash2 className="w-4 h-4" />
           </button>
         </div>
-      )}
-      {mayEdit && !unsent && line.state !== 'served' && (
-        <button type="button" onClick={onRemove} className="min-h-[36px] text-xs font-semibold text-red-700 inline-flex items-center gap-1.5">
-          <Trash2 className="w-3.5 h-3.5" /> {t('Remove')}
-        </button>
       )}
     </li>
   );

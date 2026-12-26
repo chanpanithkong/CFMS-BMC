@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 import uuid
-from fastapi import APIRouter, Body, Depends, Header, Query
+from fastapi import APIRouter, Body, Depends, File, Header, Query, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,9 @@ from app.models.iam_mnu_prc import Charge, MenuItem, ModifierGroup, Offer, Optio
 from app.schemas.common import ok, serialize_model
 from app.services.common import check_idempotency, q_money, record_audit_event, save_idempotency
 from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Recipe
+from app.services.menu_photos import delete_photo, read_photo, save_photo
+from app.services.sold_out import sold_out_ids
+from app.services.storage_service import MAX_UPLOAD_BYTES
 from app.services.pos_engine import (
     effective_recipe,
     price_from_books,
@@ -148,6 +152,7 @@ async def get_pos_menu_catalog(
     ).scalars():
         recipes_by_variant.setdefault(r.variant_id, []).append(r)
 
+    ran_out = await sold_out_ids(db, outlet) if outlet else set()
     catalog: list[dict[str, Any]] = []
     for itm in items:
         avail = itm.availability or {}
@@ -160,6 +165,9 @@ async def get_pos_menu_catalog(
         v_list = []
         for v in vars_by_item.get(itm.id, []):
             vd = serialize_model(v)
+            # Marked by the staff of this outlet; `available` is what a till may sell now
+            vd["sold_out_here"] = v.available and v.id in ran_out
+            vd["available"] = v.available and v.id not in ran_out
             vd["effective_price"] = float(price_from_books([b for b in books if b.currency == v.currency], v, now))
             rec = effective_recipe(recipes_by_variant.get(v.id, []), now)
             vd["recipe_id"] = str(rec.id) if rec else None
@@ -279,6 +287,51 @@ async def update_menu_item(
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "MENU_ITEM_UPDATED", str(itm.id), serialize_model(itm))
     await db.commit()
     return ok(serialize_model(itm))
+
+
+async def _change_photo(db: AsyncSession, ctx: CurrentUserContext, item_id: uuid.UUID, raw: bytes | None) -> dict[str, Any]:
+    itm = (await db.execute(select(MenuItem).where(MenuItem.id == item_id, MenuItem.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    if not itm:
+        raise AppError(404, "NOT_FOUND", "Menu item not found.")
+    before = itm.photo
+    itm.photo = await run_in_threadpool(save_photo, raw) if raw is not None else None
+    itm.row_version += 1
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "MENU_PHOTO_CHANGED" if itm.photo else "MENU_PHOTO_REMOVED", str(itm.id), {"before": before, "after": itm.photo}
+    )
+    await db.commit()
+    if before:
+        await run_in_threadpool(delete_photo, before)
+    return serialize_model(itm)
+
+
+@router.post("/menu-items/{item_id}/photo")
+async def upload_menu_photo(
+    item_id: uuid.UUID,
+    file: UploadFile = File(...),
+    ctx: CurrentUserContext = Depends(require_permission("mnu.menu_items:U")),
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await _change_photo(db, ctx, item_id, await file.read(MAX_UPLOAD_BYTES + 1)))
+
+
+@router.delete("/menu-items/{item_id}/photo")
+async def remove_menu_photo(
+    item_id: uuid.UUID,
+    ctx: CurrentUserContext = Depends(require_permission("mnu.menu_items:U")),
+    db: AsyncSession = Depends(get_db),
+):
+    return ok(await _change_photo(db, ctx, item_id, None))
+
+
+@router.get("/menu-photos/{name}")
+def show_menu_photo(name: str):
+    """Without sign-in, because a page cannot send one for a picture. A new picture gets a new name, so it may be kept for good."""
+    return Response(
+        content=read_photo(name),
+        media_type="image/webp",
+        headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post("/menu-items/{item_id}/publish")

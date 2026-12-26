@@ -49,11 +49,22 @@ export interface BoardOrder {
   lines: BoardLine[];
 }
 
+/** Where a table stands: its top left corner and size, in a room 1000 wide. */
+export interface Place {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  shape: 'rect' | 'round';
+}
+
 export interface BoardTable {
   id: string;
   label: string;
   seats: number;
   active: boolean;
+  /** Null until somebody arranges the table on the map. */
+  place: Place | null;
   area: { id: string; name: string; name_km: string };
   session: { id: string; guests: number; opened_at: string; server_name: string | null } | null;
 }
@@ -79,6 +90,8 @@ export interface Station {
 }
 
 export interface Board {
+  /** Sizes that cannot be sold at this outlet now, meal deals included. */
+  sold_out: string[];
   outlet: {
     id: string;
     code: string;
@@ -88,6 +101,8 @@ export interface Board {
     phone: string;
     counter_service_policy: string;
     table_service_policy: string;
+    /** Name of the picture with the outlet's KHQR code. */
+    khqr_picture: string | null;
   };
   business_date: string;
   server_time: string;
@@ -117,15 +132,26 @@ export interface MenuVariant extends Labelled {
   size_code: string;
   effective_price: number;
   available: boolean;
+  /** Off only because the staff of this outlet marked it when the menu was read. */
+  sold_out_here: boolean;
 }
 
 export interface MenuItem extends Labelled {
   id: string;
   sku: string;
+  /** Name of the picture, if there is one. */
+  photo: string | null;
   category: string;
   station_code: string;
   variants: MenuVariant[];
   modifier_groups: MenuGroup[];
+}
+
+/** One item on the sold-out screen. */
+export interface SoldOutItem extends Labelled {
+  id: string;
+  category: string;
+  variants: (Labelled & { id: string; size_code: string; sold_out: { only_today: boolean; by: string; at: string } | null })[];
 }
 
 export interface TicketItem {
@@ -162,6 +188,7 @@ export interface Ticket {
   ack_overdue: boolean;
   prep_late: boolean;
   total_elapsed_seconds: number;
+  target_seconds: number;
   items: TicketItem[];
 }
 
@@ -217,10 +244,19 @@ export interface ReceiptSnapshot {
   tenders: { method: string; currency: string; received: string; change: string }[];
 }
 
+/** A name on the sign-in screen of a shared tablet. */
+export interface PinPerson {
+  id: string;
+  full_name: string;
+  full_name_km: string;
+  blocked: boolean;
+}
+
 export interface Me {
   user: { id: string; login_name: string; full_name: string; full_name_km: string };
   roles: string[];
   permissions: Record<string, Record<string, boolean>>;
+  pin: { set: boolean; allowed: boolean };
   active_outlet_id: string | null;
   outlets: { id: string; code: string; name: string; name_km: string }[];
   terminals: { id: string; outlet_id: string; terminal_code: string; name: string }[];

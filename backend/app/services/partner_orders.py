@@ -96,7 +96,7 @@ async def map_partner_order(db: AsyncSession, outlet: Outlet, items: Any, stated
             if not isinstance(row, dict):
                 raise AppError(422, "UNMAPPED_ITEM", "An order line cannot be read.")
             item, variant = await _find_size(db, outlet.tenant_id, row)
-            await validate_item_channel_availability(item, variant, outlet, CHANNEL, now)
+            await validate_item_channel_availability(db, item, variant, outlet, CHANNEL, now)
             quantity = q_qty(row.get("quantity", 1))
             if quantity <= 0:
                 raise AppError(422, "INVALID_QUANTITY", f"The quantity of {item.sku} must be more than zero.")

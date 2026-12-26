@@ -6,6 +6,8 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
+  LayoutGrid,
+  Map as MapIcon,
   Move,
   PencilLine,
   Plus,
@@ -19,9 +21,9 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { canSend, handOver, sendOrder } from '../lib/actions';
-import { ApiError, post } from '../lib/api';
+import { ApiError, post, readStore, writeStore } from '../lib/api';
 import { useApp } from '../lib/app';
 import { money } from '../lib/currency';
 import { useI18n } from '../lib/i18n';
@@ -42,13 +44,14 @@ import {
 import { useSession } from '../lib/session';
 import type { BoardOrder, BoardTable } from '../lib/types';
 import { useBusy } from '../lib/useBusy';
+import { ArrangeModal, FloorMap } from './FloorMap';
 import { Button, Choice, Empty, iconButton, Modal, Stepper } from './ui/kit';
 
 const STAGES: Record<Stage, { label: string; badge: string; stripe: string; card: string; Icon: LucideIcon }> = {
   off: { label: 'Not in use', badge: 'bg-zinc-200 text-zinc-700', stripe: 'bg-zinc-400', card: 'border-zinc-300 border-dashed bg-zinc-100', Icon: Wrench },
   free: { label: 'Free', badge: 'bg-zinc-100 text-zinc-600', stripe: 'bg-zinc-300', card: 'border-zinc-200 bg-white', Icon: CheckCircle2 },
-  seated: { label: 'Seated', badge: 'bg-sky-100 text-sky-900', stripe: 'bg-sky-600', card: 'border-sky-200 bg-white', Icon: Users },
-  unsent: { label: 'Not sent', badge: 'bg-violet-100 text-violet-900', stripe: 'bg-violet-500', card: 'border-violet-200 bg-white', Icon: PencilLine },
+  seated: { label: 'Seated', badge: 'bg-sky-100 text-sky-900', stripe: 'bg-sky-600', card: 'border-sky-300 bg-sky-50', Icon: Users },
+  unsent: { label: 'Not sent', badge: 'bg-violet-100 text-violet-900', stripe: 'bg-violet-500', card: 'border-violet-300 bg-violet-50', Icon: PencilLine },
   queued: { label: 'Queued', badge: 'bg-orange-100 text-orange-900', stripe: 'bg-orange-500', card: 'border-orange-300 bg-orange-50', Icon: Clock },
   preparing: { label: 'Preparing', badge: 'bg-amber-100 text-amber-900', stripe: 'pos-stripe-preparing', card: 'border-amber-300 bg-amber-50', Icon: ChefHat },
   ready: { label: 'Ready', badge: 'bg-emerald-100 text-emerald-900', stripe: 'bg-emerald-600', card: 'border-emerald-400 bg-emerald-50 pos-card-ready', Icon: Bell },
@@ -72,6 +75,9 @@ const CHANNELS = {
   delivery: { label: 'Delivery', Icon: Truck },
 };
 
+const VIEW_KEY = 'fo.floor_view';
+type FloorLook = 'map' | 'list';
+
 const owed = (orders: BoardOrder[]) => orders.reduce((sum, o) => sum + (o.check?.balance ?? 0), 0);
 
 export function FloorView() {
@@ -80,9 +86,13 @@ export function FloorView() {
   const { can } = useSession();
   const [area, setArea] = useState('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [arranging, setArranging] = useState<string | null>(null);
+  // A phone starts with the list, where every table fits the width
+  const [look, setLook] = useState<FloorLook>(() => (readStore(VIEW_KEY) as FloorLook | null) ?? (window.innerWidth >= 768 ? 'map' : 'list'));
 
   const canOrder = can('ORD', 'execute') && can('MNU');
   const seesTables = can('FLR');
+  const canArrange = can('FLR', 'update');
   const areas = [...new Map(board.tables.map((tb) => [tb.area.id, tb.area])).values()];
   const visible = board.tables.filter((tb) => area === 'all' || tb.area.id === area);
   const selected = board.tables.find((tb) => tb.id === selectedId) ?? null;
@@ -108,21 +118,17 @@ export function FloorView() {
   );
 
   return (
-    <main className="max-w-[1600px] mx-auto px-3 sm:px-6 py-4 sm:py-5 space-y-5">
-      <section aria-label={t('Summary')} className="grid grid-cols-2 lg:grid-flow-col lg:auto-cols-fr lg:grid-cols-none gap-3">
+    <main className="px-3 sm:px-4 py-3 space-y-3">
+      <section aria-label={t('Summary')} className="flex items-center gap-x-5 gap-y-1 overflow-x-auto no-scrollbar text-sm whitespace-nowrap">
         {tiles.map(({ label, value, Icon }) => (
-          <div key={label} className="bg-white border border-zinc-200 rounded-2xl px-4 py-3 shadow-2xs flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <p className="text-xs text-zinc-500">{t(label)}</p>
-              <p className="text-xl font-bold tabular-nums truncate">{value}</p>
-            </div>
-            <Icon className="w-5 h-5 text-brand-700 shrink-0" />
-          </div>
+          <span key={label} className="inline-flex items-center gap-1.5 text-zinc-600">
+            <Icon className="w-4 h-4 text-brand-700" /> {t(label)} <strong className="text-base text-zinc-950 tabular-nums">{value}</strong>
+          </span>
         ))}
       </section>
 
-      <div className={seesTables ? 'grid lg:grid-cols-12 gap-5 items-start' : ''}>
-        <div className={`space-y-6 min-w-0 ${seesTables ? 'lg:col-span-8' : ''}`}>
+      <div className={seesTables ? 'lg:flex gap-4 items-start' : ''}>
+        <div className={`space-y-6 min-w-0 ${seesTables ? 'flex-1' : ''}`}>
           {seesTables && (
             <section aria-label={t('Tables')} className="space-y-3">
               <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -136,10 +142,69 @@ export function FloorView() {
                 ) : (
                   <h2 className="text-base font-bold">{t('Tables')}</h2>
                 )}
-                {takeawayButton}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Choice<FloorLook>
+                    label={t('Show tables as')}
+                    value={look}
+                    onChange={(v) => {
+                      setLook(v);
+                      writeStore(VIEW_KEY, v);
+                    }}
+                    options={[
+                      { value: 'map', label: <Labelled Icon={MapIcon} text={t('Map')} /> },
+                      { value: 'list', label: <Labelled Icon={LayoutGrid} text={t('List')} /> },
+                    ]}
+                  />
+                  {takeawayButton}
+                </div>
               </div>
-              {visible.length ? (
-                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
+              {visible.length && look === 'map' ? (
+                <>
+                  {areas
+                    .filter((a) => area === 'all' || a.id === area)
+                    .map((a) => {
+                      const inArea = visible.filter((tb) => tb.area.id === a.id);
+                      return (
+                        <div key={a.id} className="space-y-2">
+                          <div className="min-h-[42px] flex items-center justify-between gap-3">
+                            <div>
+                              <h2 className="text-sm font-bold">{pick(a.name, a.name_km)}</h2>
+                              {canArrange && !inArea.some((tb) => tb.place) && (
+                                <p className="text-xs text-zinc-600">{t('The tables stand in rows until you arrange them like the real room.')}</p>
+                              )}
+                            </div>
+                            {canArrange && (
+                              <Button tone="outline" className="shrink-0" aria-label={t('Arrange tables · {area}', { area: pick(a.name, a.name_km) })} onClick={() => setArranging(a.id)}>
+                                <Move className="w-4 h-4" /> {t('Arrange')}
+                              </Button>
+                            )}
+                          </div>
+                          <FloorMap tables={inArea}>
+                            {(tb, style) => (
+                              <MapTable
+                                key={tb.id}
+                                table={tb}
+                                orders={tableOrders(tb, board.orders)}
+                                selected={tb.id === selectedId}
+                                now={now}
+                                style={style}
+                                onSelect={() => setSelectedId(tb.id)}
+                              />
+                            )}
+                          </FloorMap>
+                        </div>
+                      );
+                    })}
+                  <div aria-hidden="true" className="flex gap-1.5 flex-wrap">
+                    {(Object.keys(STAGES) as Stage[])
+                      .filter((s) => visible.some((tb) => tableStage(tb, tableOrders(tb, board.orders)) === s))
+                      .map((s) => (
+                        <StageBadge key={s} stage={s} />
+                      ))}
+                  </div>
+                </>
+              ) : visible.length ? (
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(155px,1fr))] gap-3">
                   {visible.map((tb) => (
                     <TableCard
                       key={tb.id}
@@ -177,9 +242,9 @@ export function FloorView() {
         </div>
 
         {seesTables && (
-          <aside aria-label={t('Selected table')} className="hidden lg:block lg:col-span-4 sticky top-20">
+          <aside aria-label={t('Selected table')} className="hidden lg:block w-[360px] shrink-0 sticky top-[74px]">
             {selected ? (
-              <div className="bg-white border border-zinc-200 rounded-2xl shadow-xs p-5 max-h-[calc(100dvh-6.5rem)] overflow-y-auto">
+              <div className="bg-white border border-zinc-200 rounded-2xl shadow-xs p-5 max-h-[calc(100dvh-86px)] overflow-y-auto">
                 <TablePanel key={selected.id} table={selected} onMoved={setSelectedId} />
               </div>
             ) : (
@@ -188,6 +253,10 @@ export function FloorView() {
           </aside>
         )}
       </div>
+
+      {arranging && board.tables.some((tb) => tb.area.id === arranging) && (
+        <ArrangeModal tables={board.tables.filter((tb) => tb.area.id === arranging)} onClose={() => setArranging(null)} />
+      )}
 
       {selected && (
         <div className="lg:hidden fixed inset-0 z-40 flex items-end bg-zinc-950/40" onClick={(e) => e.target === e.currentTarget && setSelectedId(null)}>
@@ -204,7 +273,60 @@ export function FloorView() {
   );
 }
 
-function TableCard({ table, orders, selected, now, onSelect }: { table: BoardTable; orders: BoardOrder[]; selected: boolean; now: number; onSelect: () => void }) {
+function Labelled({ Icon, text }: { Icon: LucideIcon; text: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Icon className="w-4 h-4" /> {text}
+    </span>
+  );
+}
+
+interface TableProps {
+  table: BoardTable;
+  orders: BoardOrder[];
+  selected: boolean;
+  now: number;
+  onSelect: () => void;
+}
+
+/** A table on the map: small, so the stage is a colour and an icon. */
+function MapTable({ table, orders, selected, now, style, onSelect }: TableProps & { style: CSSProperties }) {
+  const { t } = useI18n();
+  const stage = tableStage(table, orders);
+  const { Icon, badge, card, label } = STAGES[stage];
+  const balance = owed(orders);
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      aria-pressed={selected}
+      title={t(label)}
+      style={style}
+      className={`absolute border-2 rounded-2xl p-1 flex flex-col items-center justify-center gap-0.5 text-center shadow-2xs hover:shadow-xs transition-shadow ${card} ${
+        selected ? 'ring-3 ring-brand-800' : ''
+      }`}
+    >
+      <span className="flex items-center gap-1.5">
+        <span className="text-xl font-bold leading-none">{table.label}</span>
+        <span className={`w-5 h-5 rounded-full flex items-center justify-center ${badge}`}>
+          <Icon className="w-3 h-3" />
+          <span className="sr-only">{t(label)}</span>
+        </span>
+      </span>
+      <span className="text-[11px] leading-tight text-zinc-700 tabular-nums whitespace-nowrap">
+        {table.session ? `${table.session.guests}/${table.seats} · ${since(table.session.opened_at, now)}` : t('{count} seats', { count: table.seats })}
+      </span>
+      {balance > 0 && (
+        <span className="font-mono text-sm leading-tight font-bold text-zinc-950 tabular-nums">
+          <span className="sr-only">{t('Unpaid')} </span>
+          {money(balance, orders[0].check!.currency)}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function TableCard({ table, orders, selected, now, onSelect }: TableProps) {
   const { t } = useI18n();
   const stage = tableStage(table, orders);
   const balance = owed(orders);
@@ -213,16 +335,16 @@ function TableCard({ table, orders, selected, now, onSelect }: { table: BoardTab
       type="button"
       onClick={onSelect}
       aria-pressed={selected}
-      className={`relative overflow-hidden text-left border rounded-2xl p-3.5 pt-4 min-h-[118px] flex flex-col justify-between gap-2 shadow-2xs transition-shadow hover:shadow-xs ${STAGES[stage].card} ${
+      className={`relative overflow-hidden text-left border rounded-2xl p-3.5 pt-5 min-h-[136px] flex flex-col justify-between gap-2 shadow-2xs transition-shadow hover:shadow-xs ${STAGES[stage].card} ${
         selected ? 'ring-2 ring-brand-800' : ''
       }`}
     >
-      <span aria-hidden="true" className={`absolute inset-x-0 top-0 h-1.5 ${STAGES[stage].stripe}`} />
+      <span aria-hidden="true" className={`absolute inset-x-0 top-0 h-2.5 ${STAGES[stage].stripe}`} />
       <span className="w-full flex items-start justify-between gap-1.5 flex-wrap">
-        <span className="font-mono text-lg font-bold">{table.label}</span>
+        <span className="text-3xl font-bold leading-none">{table.label}</span>
         <StageBadge stage={stage} />
       </span>
-      <span className="w-full flex items-end justify-between gap-2 text-xs text-zinc-600">
+      <span className="w-full flex items-end justify-between gap-2 text-sm text-zinc-700">
         <span className="inline-flex items-center gap-1 tabular-nums whitespace-nowrap">
           <Users className="w-3.5 h-3.5" />
           {table.session ? `${table.session.guests}/${table.seats} · ${since(table.session.opened_at, now)}` : table.seats}
@@ -230,7 +352,7 @@ function TableCard({ table, orders, selected, now, onSelect }: { table: BoardTab
         {balance > 0 && (
           <span className="text-right">
             <span className="block text-[11px] font-semibold text-rose-700">{t('Unpaid')}</span>
-            <span className="block font-mono text-sm font-bold text-zinc-950 tabular-nums">{money(balance, orders[0].check!.currency)}</span>
+            <span className="block font-mono text-lg leading-tight font-bold text-zinc-950 tabular-nums">{money(balance, orders[0].check!.currency)}</span>
           </span>
         )}
       </span>
@@ -270,7 +392,7 @@ function TablePanel({ table, onMoved, onClose }: { table: BoardTable; onMoved: (
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="font-mono text-2xl font-bold">{table.label}</h2>
+          <h2 className="text-3xl font-bold">{table.label}</h2>
           <p className="text-xs text-zinc-500">
             {pick(table.area.name, table.area.name_km)} · {t('{count} seats', { count: table.seats })}
           </p>
@@ -435,17 +557,17 @@ function OrderActions({ order }: { order: BoardOrder }) {
   return (
     <div className="flex gap-2 flex-wrap">
       {maySend && (
-        <Button className="flex-1" busy={is('send')} onClick={() => void run('send', 'send', () => act(() => sendOrder(order.id), t('{order} sent to the kitchen', { order: name })))}>
+        <Button big className="flex-1" busy={is('send')} onClick={() => void run('send', 'send', () => act(() => sendOrder(order.id), t('{order} sent to the kitchen', { order: name })))}>
           <Send className="w-4 h-4" /> {t('Send')}
         </Button>
       )}
       {mayServe && (
-        <Button className="flex-1" busy={is('serve')} onClick={() => void run('serve', 'serve', () => act(() => handOver(order), t('{order} handed over', { order: name })))}>
+        <Button big className="flex-1" busy={is('serve')} onClick={() => void run('serve', 'serve', () => act(() => handOver(order), t('{order} handed over', { order: name })))}>
           <Bell className="w-4 h-4" /> {t(order.channel === 'dine_in' ? 'Served' : 'Hand over')}
         </Button>
       )}
       {mayPay && (
-        <Button tone={mayServe || maySend ? 'outline' : 'primary'} className="flex-1" onClick={() => pay(order.id)}>
+        <Button tone={mayServe || maySend ? 'outline' : 'primary'} big className="flex-1" onClick={() => pay(order.id)}>
           <Receipt className="w-4 h-4" /> {t('Pay')}
         </Button>
       )}
@@ -466,7 +588,7 @@ function OrderCard({ order }: { order: BoardOrder }) {
       <div className="space-y-2">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
-            <h3 className="font-mono text-lg font-bold">{orderName(order)}</h3>
+            <h3 className="text-xl font-bold">{orderName(order)}</h3>
             <p className="text-xs text-zinc-600 flex items-center gap-1">
               <Icon className="w-3.5 h-3.5" /> {t(label)} · {since(order.created_at, now)}
             </p>

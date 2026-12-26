@@ -44,6 +44,8 @@ from app.services.common import (
     record_audit_event,
     save_idempotency,
 )
+from app.services.floor_map import read_place
+from app.services.sold_out import is_sold_out
 from app.services.pos_engine import (
     close_order_if_complete,
     recalculate_check,
@@ -290,6 +292,36 @@ async def activate_area(
     a.row_version += 1
     await db.commit()
     return ok(serialize_model(a))
+
+
+@router.put("/areas/{area_id}/map")
+async def arrange_area(
+    area_id: uuid.UUID,
+    payload: dict[str, Any] = Body(...),
+    ctx: CurrentUserContext = Depends(require_permission("flr.dining_tables:U")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Saves where the tables of one area stand: `places` holds one place for each table id."""
+    a = (
+        await db.execute(select(Area).where(Area.id == area_id, Area.tenant_id == ctx.tenant_id, Area.outlet_id.in_(ctx.scope_outlet_ids)))
+    ).scalar_one_or_none()
+    if not a:
+        raise AppError(404, "NOT_FOUND", "Area not found.")
+    places = payload.get("places")
+    if not isinstance(places, dict) or not places:
+        raise AppError(422, "INVALID_PLACE", "Send a place for each table.")
+    tables = {str(t.id): t for t in (await db.execute(select(DiningTable).where(DiningTable.area_id == a.id))).scalars()}
+    for table_id, value in places.items():
+        table, place = tables.get(table_id), read_place(value)
+        if table is None:
+            raise AppError(409, "TABLE_NOT_IN_AREA", "The tables of this area have changed. Open the map again.")
+        if place is None:
+            raise AppError(422, "INVALID_PLACE", f"The place of table {table.label} is not inside the room.")
+        if table.map_position != place:
+            table.map_position = place
+            table.row_version += 1
+    await db.commit()
+    return ok({"placed": len(places)})
 
 
 @router.get("/areas/{area_id}/history")
@@ -1136,7 +1168,7 @@ async def add_order_line(
     outlet = (await db.execute(select(Outlet).where(Outlet.id == order.outlet_id))).scalar_one()
 
     at_time = datetime.now(timezone.utc)
-    await validate_item_channel_availability(menu_item, variant, outlet, order.channel, at_time)
+    await validate_item_channel_availability(db, menu_item, variant, outlet, order.channel, at_time)
 
     qty = q_qty(payload.get("quantity", 1))
     if qty <= Decimal("0"):
@@ -1323,6 +1355,12 @@ async def amend_order_line(
     if "quantity" in payload and payload["quantity"] is not None:
         if q_qty(payload["quantity"]) <= Decimal("0"):
             raise AppError(422, "INVALID_QUANTITY", "Order quantity must be positive; void the line to remove it (Section 17).")
+        if q_qty(payload["quantity"]) > ol.quantity:
+            # Fewer is always possible; more of something that ran out is not
+            item = (await db.execute(select(MenuItem).where(MenuItem.id == variant.item_id))).scalar_one()
+            outlet = (await db.execute(select(Outlet).join(Order, Order.outlet_id == Outlet.id).where(Order.id == ol.order_id))).scalar_one()
+            if await is_sold_out(db, outlet, item, variant):
+                raise AppError(409, "VARIANT_SOLD_OUT", f"'{item.label_en}' ({variant.size_code}) is sold out at {outlet.code} (FR-012).")
         ol.quantity = q_qty(payload["quantity"])
         ol.billable_qty = ol.quantity
         seated = (await db.execute(select(SeatAllocation).where(SeatAllocation.line_id == ol.id))).scalars().all()
@@ -1843,6 +1881,7 @@ def _serialize_kds_ticket(t: Ticket, items: list[TicketItem], order: Order | Non
     d["queue_age_seconds"] = queue_age_s
     d["active_prep_seconds"] = active_prep_s
     d["total_elapsed_seconds"] = total_elapsed_s
+    d["target_seconds"] = target_s
     d["ack_overdue"] = (ack is None) and (queue_age_s >= 30)
     d["prep_late"] = (t.status not in {"ready", "handed_over", "cancelled"}) and (total_elapsed_s > target_s)
     d["items"] = [serialize_model(i) for i in items]

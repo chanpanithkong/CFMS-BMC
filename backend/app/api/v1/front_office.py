@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Body, Depends
 from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,7 +22,9 @@ from app.models.bil_pay_fin import Check, Shift, Tender
 from app.models.flr_ord_kds import Area, DiningTable, Order, OrderLine, SeatAllocation, Station, TableSession, Ticket, TicketItem
 from app.models.iam_mnu_prc import MenuItem, Outlet, Terminal, User, Variant
 from app.schemas.common import ok
+from app.services.floor_map import read_place
 from app.services.common import compute_trading_date
+from app.services.sold_out import marks, set_sold_out, sold_out_ids
 
 router = APIRouter(tags=["Front office app"])
 
@@ -52,12 +54,15 @@ async def front_office_board(
             "phone": outlet.phone,
             "counter_service_policy": outlet.counter_service_policy,
             "table_service_policy": outlet.table_service_policy,
+            "khqr_picture": outlet.khqr_picture,
         },
         "business_date": compute_trading_date(now, outlet.zone, outlet.trading_cutoff).isoformat(),
         "server_time": now.isoformat(),
         "khr_rate": await _khr_rate(db, ctx, outlet),
         "tables": [],
         "orders": [],
+        # On every board, so all tablets stop selling an item within seconds
+        "sold_out": [str(i) for i in await sold_out_ids(db, outlet)],
         "stations": [
             {"id": str(s.id), "code": s.code, "name": s.name, "name_km": s.name_km}
             for s in (
@@ -71,6 +76,75 @@ async def front_office_board(
     if ctx.can("ORD", "view"):
         board["orders"] = await _orders(db, oid, ctx.can_view_bills)
     return ok(board)
+
+
+def _may_mark_sold_out(ctx: CurrentUserContext) -> None:
+    """The people who sell or make the items: servers, cashiers, the stations and supervisors."""
+    if not (ctx.can("ORD", "execute") or ctx.can("KDS", "execute")):
+        raise AppError(403, "PERMISSION_DENIED", "Your role cannot mark items as sold out.")
+
+
+async def _sold_out_list(db: AsyncSession, outlet: Outlet) -> list[dict[str, Any]]:
+    """The menu of this outlet with its marks. Meal deals are left out: they follow what they contain."""
+    marked = await marks(db, outlet)
+    people = dict((await db.execute(select(User.id, User.full_name).where(User.id.in_({m.created_by for m in marked.values()})))).all()) if marked else {}
+    rows = (
+        await db.execute(
+            select(MenuItem, Variant)
+            .join(Variant, Variant.item_id == MenuItem.id)
+            .where(MenuItem.tenant_id == outlet.tenant_id, MenuItem.active.is_(True), Variant.available.is_(True))
+            .order_by(MenuItem.category_sort, MenuItem.label_en, Variant.price)
+        )
+    ).all()
+    items: dict[uuid.UUID, dict[str, Any]] = {}
+    for item, v in rows:
+        rules = item.availability or {}
+        if rules.get("combo_components") or (rules.get("outlet_codes") and outlet.code not in rules["outlet_codes"]):
+            continue
+        entry = items.setdefault(
+            item.id, {"id": str(item.id), "label_en": item.label_en, "label_km": item.label_km, "category": item.category, "variants": []}
+        )
+        m = marked.get(v.id)
+        entry["variants"].append(
+            {
+                "id": str(v.id),
+                "label_en": v.label_en,
+                "label_km": v.label_km,
+                "size_code": v.size_code,
+                "sold_out": {"only_today": m.business_date is not None, "by": people.get(m.created_by, ""), "at": m.created_at.isoformat()} if m else None,
+            }
+        )
+    return list(items.values())
+
+
+@router.get("/front-office/sold-out")
+async def list_sold_out(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    _may_mark_sold_out(ctx)
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == target_outlet_id(ctx, {})))).scalar_one()
+    return ok(await _sold_out_list(db, outlet))
+
+
+@router.post("/front-office/sold-out")
+async def mark_sold_out(
+    payload: dict[str, Any] = Body(...),
+    ctx: CurrentUserContext = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Marks sizes as sold out at the caller's outlet, for today or until switched back, or puts them back on sale."""
+    _may_mark_sold_out(ctx)
+    outlet = (await db.execute(select(Outlet).where(Outlet.id == target_outlet_id(ctx, {})))).scalar_one()
+    if not isinstance(payload.get("sold_out"), bool) or not isinstance(payload.get("variant_ids"), list):
+        raise AppError(422, "VALIDATION_ERROR", "variant_ids and sold_out are required.")
+    try:
+        wanted = {uuid.UUID(str(x)) for x in payload["variant_ids"]}
+    except ValueError:
+        raise AppError(422, "VALIDATION_ERROR", "A size id cannot be read.")
+    variants = (await db.execute(select(Variant).where(Variant.id.in_(wanted), Variant.tenant_id == ctx.tenant_id))).scalars().all()
+    if not wanted or len(variants) != len(wanted):
+        raise AppError(404, "VARIANT_NOT_FOUND", "Menu size not found.")
+    await set_sold_out(db, outlet, list(variants), payload["sold_out"], payload.get("only_today") is not False, ctx.user.id, ctx.user.login_name)
+    await db.commit()
+    return ok(await _sold_out_list(db, outlet))
 
 
 async def _khr_rate(db: AsyncSession, ctx: CurrentUserContext, outlet: Outlet) -> float | None:
@@ -125,6 +199,7 @@ async def _tables(db: AsyncSession, oid: uuid.UUID) -> list[dict[str, Any]]:
             "label": t.label,
             "seats": t.seats,
             "active": t.active,
+            "place": read_place(t.map_position),
             "area": {"id": str(a.id), "name": a.name, "name_km": a.name_km},
             "session": {
                 "id": str(s.id),

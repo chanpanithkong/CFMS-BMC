@@ -6,6 +6,11 @@
  */
 const KEYS = { access: 'cfms_fo_access', refresh: 'cfms_fo_refresh', outlet: 'cfms_fo_outlet' } as const;
 
+/** Names this tablet for PIN sign-in. It stays when somebody signs out. */
+const DEVICE = 'cfms_fo_device';
+/** Changes when another person signs in, so other windows of this app follow. */
+export const PERSON = 'cfms_fo_person';
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -38,17 +43,22 @@ export interface Tokens {
   access_token: string;
   refresh_token: string;
   active_outlet_id?: string | null;
+  device_token?: string;
 }
 
 export function storeTokens(t: Tokens) {
   writeStore(KEYS.access, t.access_token);
   writeStore(KEYS.refresh, t.refresh_token);
   if (t.active_outlet_id) writeStore(KEYS.outlet, t.active_outlet_id);
+  if (t.device_token) writeStore(DEVICE, t.device_token);
 }
 
 export function clearTokens() {
   Object.values(KEYS).forEach((k) => writeStore(k, null));
 }
+
+export const deviceToken = () => readStore(DEVICE);
+export const saveDeviceToken = (token: string) => writeStore(DEVICE, token);
 
 export const hasTokens = () => Boolean(readStore(KEYS.refresh));
 
@@ -59,7 +69,8 @@ export function setSignedOutHandler(fn: () => void) {
 
 async function send(path: string, init: RequestInit, token: string | null): Promise<Response> {
   const headers = new Headers(init.headers);
-  if (init.body) headers.set('Content-Type', 'application/json');
+  // The browser itself describes a form with a file
+  if (typeof init.body === 'string') headers.set('Content-Type', 'application/json');
   if (token) headers.set('Authorization', `Bearer ${token}`);
   const outlet = readStore(KEYS.outlet);
   if (outlet && token) headers.set('X-Outlet-Id', outlet);
@@ -92,6 +103,20 @@ export function refreshTokens(outletId?: string): Promise<boolean> {
   return refreshing;
 }
 
+/** Signs in with a PIN and signs the person before out. A renewal that is still running must not store old tokens after it. */
+export async function pinSignIn(userId: string, pin: string): Promise<Tokens> {
+  await refreshing?.catch(() => {});
+  return withLock(async () => {
+    const tokens = await api<Tokens>('/auth/pin/login', {
+      method: 'POST',
+      auth: false,
+      body: { device_token: deviceToken(), user_id: userId, pin, outlet_id: readStore(KEYS.outlet), previous_refresh_token: readStore(KEYS.refresh) },
+    });
+    storeTokens(tokens);
+    return tokens;
+  });
+}
+
 function withLock<T>(fn: () => Promise<T>): Promise<T> {
   // Web Locks need https or localhost; over plain http on the café network the single window rule is enough
   if (typeof navigator !== 'undefined' && navigator.locks) return navigator.locks.request('cfms_fo_refresh', fn) as Promise<T>;
@@ -99,18 +124,19 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 interface CallOptions {
-  method?: 'GET' | 'POST' | 'PATCH';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   /** Repeating a request with the same key is safe: the server answers with the first result. */
   key?: string;
   auth?: boolean;
+  headers?: Record<string, string>;
 }
 
-export async function api<T = any>(path: string, { method = 'GET', body, key, auth = true }: CallOptions = {}): Promise<T> {
+export async function api<T = any>(path: string, { method = 'GET', body, key, auth = true, headers }: CallOptions = {}): Promise<T> {
   const init: RequestInit = {
     method,
-    body: body === undefined ? (method === 'GET' ? undefined : '{}') : JSON.stringify(body),
-    headers: key ? { 'Idempotency-Key': key } : undefined,
+    body: body === undefined ? (method === 'GET' ? undefined : '{}') : body instanceof FormData ? body : JSON.stringify(body),
+    headers: key ? { 'Idempotency-Key': key } : headers,
   };
   const used = auth ? readStore(KEYS.access) : null;
   let res = await send(path, init, used);
@@ -134,6 +160,10 @@ export async function api<T = any>(path: string, { method = 'GET', body, key, au
 
 export const post = <T = any>(path: string, body?: unknown, key?: string) => api<T>(path, { method: 'POST', body, key });
 export const patch = <T = any>(path: string, body: unknown) => api<T>(path, { method: 'PATCH', body });
+
+export const put = <T = any>(path: string, body: unknown) => api<T>(path, { method: 'PUT', body });
+
+export const photoUrl = (photo: string) => `/api/v1/menu-photos/${photo}`;
 
 /** Works on plain http too, where crypto.randomUUID is missing. */
 export function newKey(): string {

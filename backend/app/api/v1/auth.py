@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 from fastapi import APIRouter, Body, Depends, Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -21,9 +21,10 @@ from app.core.security import (
     verify_password,
     verify_totp_code,
 )
-from app.models.iam_mnu_prc import AuthSession, Grant, LoginHistory, Outlet, Tenant, Terminal, User
+from app.models.iam_mnu_prc import AuthSession, Grant, LoginHistory, Outlet, PinDevice, Tenant, Terminal, User
 from app.schemas.common import ok, serialize_model
 from app.services.common import record_audit_event
+from app.services.pin_sign_in import password_was_used, pin_state, trust_device, verify_pin
 
 router = APIRouter(tags=["M01 Auth & Account"])
 
@@ -34,7 +35,17 @@ async def revoke_sessions(db: AsyncSession, user_id: uuid.UUID, keep: uuid.UUID 
     ended = [s for s in rows if s.id != keep]
     for s in ended:
         s.revoked_at = datetime.now(timezone.utc)
+    # The PIN works again on a shared tablet only after the password was used there
+    await db.execute(delete(PinDevice).where(PinDevice.user_id == user_id))
     return len(ended)
+
+
+async def end_session_family(db: AsyncSession, raw_refresh: str) -> None:
+    sess = (await db.execute(select(AuthSession).where(AuthSession.refresh_token_hash == hash_refresh_token(raw_refresh)))).scalar_one_or_none()
+    if sess is None:
+        return
+    for row in (await db.execute(select(AuthSession).where(AuthSession.family_id == sess.family_id, AuthSession.revoked_at.is_(None)))).scalars():
+        row.revoked_at = datetime.now(timezone.utc)
 
 
 def check_password_strength(password: str) -> None:
@@ -185,10 +196,14 @@ async def unlock_terminal(
 ):
     """SEC-10: continue the same session after the idle lock, so an earlier second factor stays valid."""
     await _refuse_if_locked(db, request, ctx.user)
-    if not verify_password(str(payload.get("password") or ""), ctx.user.password_hash):
+    if payload.get("pin"):
+        await verify_pin(db, ctx.user, str(payload["pin"]))
+    elif verify_password(str(payload.get("password") or ""), ctx.user.password_hash):
+        ctx.user.failed_attempts = 0
+        await password_was_used(db, ctx.user)
+    else:
         await _count_failure(db, request, ctx.user, "unlock_failed")
         raise AppError(400, "INVALID_PASSWORD", "The password is incorrect.")
-    ctx.user.failed_attempts = 0
     await db.commit()
     return ok({"unlocked": True})
 
@@ -255,6 +270,9 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
     user.failed_attempts = 0
     user.locked_until = None
     bundle = await _issue_session_bundle(db, user, mfa_verified, outlet_uuid, terminal_uuid, request)
+    has_pin = await password_was_used(db, user)
+    if payload.get("trust_device") and has_pin:
+        bundle["device_token"] = await trust_device(db, user, payload.get("device_token"))
     await _log_sign_in(db, request, user.tenant_id, user, login_name, "success")
     await db.commit()
     return ok(bundle)
@@ -358,6 +376,7 @@ async def logout(
         ).scalars().all()
         for s in sessions:
             s.revoked_at = now
+        await db.execute(delete(PinDevice).where(PinDevice.user_id == ctx.user.id))
     elif ctx.session_id:
         sess = (await db.execute(select(AuthSession).where(AuthSession.id == ctx.session_id))).scalar_one_or_none()
         if sess:
@@ -395,6 +414,7 @@ async def get_me(ctx: CurrentUserContext = Depends(get_current_user), db: AsyncS
             "can_view_cost": ctx.can_view_cost,
             "can_view_delivery_pii": ctx.can_view_delivery_pii,
             "mfa_verified": ctx.mfa_verified,
+            "pin": await pin_state(db, ctx.user),
             "active_outlet_id": str(ctx.active_outlet_id) if ctx.active_outlet_id else None,
             "outlets": [serialize_model(o) for o in outlets],
             "terminals": [serialize_model(t) for t in terminals],

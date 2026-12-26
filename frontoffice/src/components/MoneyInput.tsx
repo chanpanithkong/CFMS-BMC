@@ -11,6 +11,8 @@ interface MoneyInputProps {
   onChange: (value: string) => void;
   required?: boolean;
   large?: boolean;
+  /** Typed on the number pad of the page: the tablet's own keyboard stays closed. */
+  pad?: boolean;
 }
 
 /** Amount field that shows $1,234.50 or 71,100៛ while typing. */
@@ -21,6 +23,7 @@ export function MoneyInput({
   onChange,
   required,
   large,
+  pad,
 }: MoneyInputProps) {
   const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
     const el = e.target;
@@ -46,7 +49,8 @@ export function MoneyInput({
         )}
         <input
           type="text"
-          inputMode={currency === 'USD' ? 'decimal' : 'numeric'}
+          inputMode={pad ? 'none' : currency === 'USD' ? 'decimal' : 'numeric'}
+          autoFocus={pad}
           autoComplete="off"
           required={required}
           placeholder={currency === 'USD' ? '0.00' : '0'}
@@ -54,10 +58,10 @@ export function MoneyInput({
           onChange={handleChange}
           onFocus={(e) => e.target.select()}
           onBlur={() => {
-            if (value && currency === 'USD') onChange(Number(value).toFixed(2));
+            if (!pad && value && currency === 'USD') onChange(Number(value).toFixed(2));
           }}
           className={`w-full min-w-0 bg-transparent text-right tabular-nums text-zinc-950 focus:outline-none ${
-            large ? 'text-2xl font-semibold' : 'text-sm font-medium'
+            large ? 'text-3xl font-bold' : 'text-sm font-medium'
           }`}
         />
         {currency === 'KHR' && (

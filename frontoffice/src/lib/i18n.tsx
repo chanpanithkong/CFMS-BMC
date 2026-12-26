@@ -16,6 +16,9 @@ const ERRORS: Record<string, string> = {
   PREPARATION_IN_PROGRESS: 'The kitchen is still preparing items for this table.',
   OPEN_SHIFT_REQUIRED: 'Open the cash drawer for this currency first.',
   SHIFT_ALREADY_OPEN: 'This drawer is already open.',
+  TABLE_NOT_IN_AREA: 'The tables of this area have changed. Open the map again.',
+  INVALID_PHOTO: 'This file is not a JPG, PNG or WebP picture.',
+  PHOTO_TOO_LARGE: 'The picture is too large. Use a smaller one.',
   VARIANT_SOLD_OUT: 'This item is sold out.',
   PREPAY_BALANCE_UNSETTLED: 'This order must be paid before it goes to the kitchen.',
   PREPAY_REQUIRED: 'This order must be paid before it goes to the kitchen.',
@@ -32,6 +35,11 @@ const ERRORS: Record<string, string> = {
   PERMISSION_DENIED: 'Your role cannot do this.',
   DIETARY_ACK_REQUIRED: 'Read and confirm the note on this ticket first.',
   INVALID_PASSWORD: 'The password is not correct.',
+  INVALID_PIN: 'Wrong PIN. Tries left: {tries_left}.',
+  PIN_BLOCKED: 'Too many wrong PINs. Sign in with your password to use the PIN again.',
+  PIN_NOT_ALLOWED: 'Please sign in with your password.',
+  WEAK_PIN: 'This PIN is too easy to guess. Choose another one.',
+  ACCOUNT_LOCKED: 'Too many wrong tries. Wait 15 minutes and try again.',
   INVALID_CREDENTIALS: 'The login name or password is not correct.',
 };
 
@@ -73,7 +81,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       pick: (en: string | null | undefined, km?: string | null) => (lang === 'km' && km ? km : (en ?? '')),
       errorText: (err: unknown) => {
         if (!(err instanceof ApiError)) return t('Something went wrong. Please try again.');
-        if (ERRORS[err.code]) return t(ERRORS[err.code]);
+        if (ERRORS[err.code]) return t(ERRORS[err.code], err.details as Vars);
         // Requirement numbers in the server's messages mean nothing to the staff
         return err.message.replace(/\s*\([^()]*\b(?:FR|AC|TS|NFR|SEC|WF|LOC|BR|Section)\b[^()]*\)/g, '');
       },

@@ -1,6 +1,7 @@
 'use client';
 
 import { createContext, useContext } from 'react';
+import type { GuestPayment } from './guestScreen';
 import type { Board, MenuItem } from './types';
 
 /** Which order the order screen works on. */
@@ -18,6 +19,9 @@ export interface AppContextValue {
   loadMenu: (channel: string) => Promise<void>;
   openOrder: (target: Target) => void;
   pay: (orderId: string) => void;
+  openSoldOut: () => void;
+  /** Tells the customer screen what the guest pays now; null when the payment window closes. */
+  showPayment: (payment: GuestPayment | null) => void;
   /** Runs an action, shows its error to the person, and reads the board again. True when it worked. */
   act: (fn: () => Promise<unknown>, done?: string) => Promise<boolean>;
 }

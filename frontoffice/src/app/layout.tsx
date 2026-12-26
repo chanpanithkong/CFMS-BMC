@@ -1,6 +1,5 @@
 import type { Metadata, Viewport } from 'next';
 import { I18nProvider } from '../lib/i18n';
-import { SessionProvider } from '../lib/session';
 import { ThemeProvider } from '../lib/theme';
 import './globals.css';
 
@@ -20,9 +19,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
     <html lang="en" suppressHydrationWarning>
       <body className="min-h-dvh bg-[var(--pos-bg)] text-zinc-950 antialiased selection:bg-brand-900 selection:text-white">
         <I18nProvider>
-          <ThemeProvider>
-            <SessionProvider>{children}</SessionProvider>
-          </ThemeProvider>
+          <ThemeProvider>{children}</ThemeProvider>
         </I18nProvider>
       </body>
     </html>

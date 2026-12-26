@@ -82,6 +82,28 @@ html[data-fo-font="xl"] { font-size: 20px; }
   button:focus-visible, a:focus-visible { outline: 2px solid var(--color-brand-700); outline-offset: 2px; }
 }
 
+/* The kitchen: light text on black. Greys turn around, so shared buttons and menus fit in without their own dark classes. */
+.fo-dark {
+  color-scheme: dark;
+  color: #fafafa;
+  --color-zinc-50: #18181b;
+  --color-zinc-100: #27272a;
+  --color-zinc-200: #3f3f46;
+  --color-zinc-300: #52525b;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-500: #a1a1aa;
+  --color-zinc-600: #d4d4d8;
+  --color-zinc-700: #e4e4e7;
+  --color-zinc-800: #f4f4f5;
+  --color-zinc-950: #fafafa;
+  --color-brand-50: #3f3f46;
+  --color-brand-900: var(--color-brand-700);
+  --color-brand-800: var(--color-brand-600);
+}
+.fo-dark .bg-white { background-color: #303036; }
+.fo-dark .text-brand-800, .fo-dark .text-brand-900, .fo-dark .text-brand-950 { color: #ffffff; }
+.fo-dark .text-red-700 { color: #fca5a5; }
+
 .no-scrollbar { scrollbar-width: none; }
 .no-scrollbar::-webkit-scrollbar { display: none; }
 
@@ -115,6 +137,11 @@ html[data-fo-font="xl"] { font-size: 20px; }
 
 .pos-card-ready { animation: posReadyGlow 2.1s ease-in-out infinite; }
 .pos-card-working { animation: posWorkingGlow 1.1s ease-in-out infinite; }
+.pos-room-grid {
+  background-image: linear-gradient(#e4e4e7 1px, transparent 1px), linear-gradient(90deg, #e4e4e7 1px, transparent 1px);
+  background-size: 5% 50px;
+}
+
 .pos-spin { animation: posSpin 0.8s linear infinite; }
 .pos-sheet { animation: posSheetUp 0.18s ease-out both; }
 

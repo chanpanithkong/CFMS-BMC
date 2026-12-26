@@ -1,6 +1,6 @@
 'use client';
 
-import { ChefHat, ChevronDown, ClipboardList, ExternalLink, LayoutGrid, LogOut, Wallet, WifiOff } from 'lucide-react';
+import { ChefHat, ChevronDown, ClipboardList, ExternalLink, KeyRound, LayoutGrid, LogOut, MonitorSmartphone, UserRoundCog, Wallet, WifiOff } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
 import { useSession } from '../lib/session';
 import type { Board, Me } from '../lib/types';
@@ -36,11 +36,13 @@ interface Props {
   readyCount: number;
   onView: (v: View) => void;
   onDrawer: () => void;
+  onPin: () => void;
+  onCustomerScreen: () => void;
 }
 
-export function TopBar({ view, views, board, offline, readyCount, onView, onDrawer }: Props) {
+export function TopBar({ view, views, board, offline, readyCount, onView, onDrawer, onPin, onCustomerScreen }: Props) {
   const { t, pick } = useI18n();
-  const { me, can, signOut, switchOutlet } = useSession();
+  const { me, can, lock, signOut, switchOutlet } = useSession();
   const tabs = {
     floor: { label: t(can('FLR') ? 'Tables' : 'Orders'), icon: LayoutGrid },
     order: { label: t('Order'), icon: ClipboardList },
@@ -49,12 +51,15 @@ export function TopBar({ view, views, board, offline, readyCount, onView, onDraw
   const drawer = t(board.shifts.some((s) => s.status === 'open') ? 'Drawer open' : 'Drawer closed');
   const drawerOpen = board.shifts.some((s) => s.status === 'open');
 
+  // The kitchen reads from a distance on black; the frame follows
+  const dark = view === 'kitchen' ? 'fo-dark !bg-zinc-50' : 'bg-white';
+
   const nav = (phone: boolean) => (
     <nav
       aria-label={t('Main menu')}
       className={
         phone
-          ? 'md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-zinc-200 grid grid-flow-col auto-cols-fr pb-[env(safe-area-inset-bottom)]'
+          ? `md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-zinc-200 grid grid-flow-col auto-cols-fr pb-[env(safe-area-inset-bottom)] ${dark}`
           : 'hidden md:flex items-center gap-1 p-1 rounded-xl bg-zinc-100'
       }
     >
@@ -95,8 +100,8 @@ export function TopBar({ view, views, board, offline, readyCount, onView, onDraw
 
   return (
     <>
-      <header className="sticky top-0 z-30 bg-white border-b border-zinc-200">
-        <div className="max-w-[1600px] mx-auto px-3 sm:px-6 py-2.5 flex items-center justify-between gap-2 sm:gap-3">
+      <header className={`sticky top-0 z-30 shrink-0 border-b border-zinc-200 ${dark}`}>
+        <div className="px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <span className="hidden xl:block">
               <Brand />
@@ -115,6 +120,9 @@ export function TopBar({ view, views, board, offline, readyCount, onView, onDraw
             <LanguageMenu />
             <DisplayMenu />
             <FullscreenButton />
+            <button type="button" onClick={lock} title={t('Switch person')} aria-label={t('Switch person')} className={`${iconButton} !hidden md:!inline-flex`}>
+              <UserRoundCog className="w-4 h-4" />
+            </button>
             <DropdownMenu>
               <DropdownMenuTrigger title={t('Account')} aria-label={t('Account')} className={iconButton}>
                 <span className="w-6 h-6 -mx-1 sm:mx-0 rounded-full bg-brand-900 text-white text-[11px] font-bold flex items-center justify-center">
@@ -128,6 +136,25 @@ export function TopBar({ view, views, board, offline, readyCount, onView, onDraw
                   <p className="text-xs text-zinc-500">{me?.roles.map((r) => t(ROLE_NAMES[r] ?? r)).join(', ')}</p>
                 </div>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={lock}>
+                  <span className="inline-flex items-center gap-2">
+                    <UserRoundCog className="w-4 h-4" /> {t('Switch person')}
+                  </span>
+                </DropdownMenuItem>
+                {me?.pin?.allowed && (
+                  <DropdownMenuItem onClick={onPin}>
+                    <span className="inline-flex items-center gap-2">
+                      <KeyRound className="w-4 h-4" /> {t(me.pin.set ? 'Change my PIN' : 'Set my PIN')}
+                    </span>
+                  </DropdownMenuItem>
+                )}
+                {can('ORD', 'execute') && can('BIL') && (
+                  <DropdownMenuItem onClick={onCustomerScreen}>
+                    <span className="inline-flex items-center gap-2">
+                      <MonitorSmartphone className="w-4 h-4" /> {t('Customer screen')}
+                    </span>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onClick={() => window.open('/', '_blank', 'noopener')}>
                   <span className="inline-flex items-center gap-2">
                     <ExternalLink className="w-4 h-4" /> {t('Back office')}
