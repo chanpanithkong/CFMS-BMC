@@ -172,7 +172,8 @@ case "${1:-run}" in
     if ! pg_restore --no-owner --no-acl --exit-on-error -j 2 -d "${DB}_restoring" "$src"; then
       adm -q -c "drop database ${DB}_restoring"; say "The restore failed. Nothing was changed."; exit 1
     fi
-    sql -q -d "${DB}_restoring" -c analyze
+    # A sign-in that was ended after this backup must not come back to life
+    sql -q -d "${DB}_restoring" -c "update auth_sessions set revoked_at = now() where revoked_at is null" -c analyze || { say "The restore failed. Nothing was changed."; exit 1; }
     adm -c "select pg_terminate_backend(pid) from pg_stat_activity where datname in ('$DB', '${DB}_before_restore')" > /dev/null
     adm -q -c "drop database if exists ${DB}_before_restore" || exit 1
     # Both names change together or not at all

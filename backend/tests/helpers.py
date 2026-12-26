@@ -8,6 +8,15 @@ from app.services.provider_signature import sign_event
 SEED_PASSWORD = "Admin@2026!"
 
 
+async def choose_own_password(api: "Api", name: str, temporary: str, own: str) -> dict:
+    r = await api.client.post("/api/v1/auth/login", json={"login_name": name, "password": temporary})
+    assert r.status_code == 200 and r.json()["data"]["password_change_required"], r.text
+    assert "access_token" not in r.json()["data"]
+    done = await api.client.post("/api/v1/auth/first-password", json={"change_token": r.json()["data"]["change_token"], "new_password": own})
+    assert done.status_code == 200, done.text
+    return done.json()["data"]
+
+
 class Api:
     def __init__(self, client: AsyncClient, sessions: Any) -> None:
         self.client = client

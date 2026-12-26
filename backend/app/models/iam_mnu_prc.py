@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 import uuid
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, Uuid, false as sa_false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -217,6 +217,8 @@ class User(Base, MasterMixin):
     discount_ceiling: Mapped[Decimal] = mapped_column(Numeric(18, 4), nullable=False, default=Decimal("1.0000"))
     default_outlet_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     disable_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Someone else chose the password: the person must choose their own at the next sign-in
+    must_change_password: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=sa_false())
 
 
 class UserPin(Base, MasterMixin):

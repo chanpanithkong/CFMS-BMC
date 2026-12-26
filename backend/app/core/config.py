@@ -1,3 +1,4 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -9,7 +10,12 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://cfms:cfms_secret@localhost:5432/cfms_bmc"
     SYNC_DATABASE_URL: str = "postgresql+psycopg2://cfms:cfms_secret@localhost:5432/cfms_bmc"
 
-    JWT_SECRET_KEY: str = "cfms-bmc-enterprise-jwt-secret-key-2026-change-in-prod"
+    # Signs every sign-in. ops/setup.ps1 makes a random one; the server does not start with one that was published.
+    JWT_SECRET_KEY: str = ""
+    # true = development, tests and demos only: the published demo password and a weak JWT_SECRET_KEY are accepted.
+    ALLOW_DEMO_LOGINS: bool = False
+    # true = testing only: buttons that sign in without a password, on the computer that runs the system and nowhere else.
+    QUICK_LOGIN: bool = False
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
     REFRESH_TOKEN_EXPIRE_DAYS: int = 14
@@ -44,6 +50,14 @@ class Settings(BaseSettings):
     MESSAGING_ENABLED: bool = True
     # Encrypts the saved bot token, SMTP password and so on; empty = derived from JWT_SECRET_KEY.
     MESSAGING_SECRET_KEY: str = ""
+
+    @model_validator(mode="after")
+    def _needs_own_secret(self):
+        published = ("cfms-bmc-enterprise-jwt-secret-key", "replace-with-")
+        if not self.ALLOW_DEMO_LOGINS and (len(self.JWT_SECRET_KEY) < 32 or self.JWT_SECRET_KEY.startswith(published)):
+            raise ValueError("JWT_SECRET_KEY must be your own random text of 32 characters or more. Run ops/setup.ps1, or set ALLOW_DEMO_LOGINS=true for development.")
+        self.JWT_SECRET_KEY = self.JWT_SECRET_KEY or "development-only-key-never-used-by-a-real-system"
+        return self
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

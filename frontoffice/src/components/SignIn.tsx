@@ -2,7 +2,7 @@
 
 import { ArrowLeft, Coffee, KeyRound, Lock, LogOut, Users } from 'lucide-react';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { api, deviceToken, type Tokens } from '../lib/api';
+import { ApiError, api, deviceToken, type Tokens } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { useSession } from '../lib/session';
 import type { PinPerson } from '../lib/types';
@@ -172,24 +172,57 @@ function PasswordSignIn({ onNames }: { onNames?: () => void }) {
   const [password, setPassword] = useState('');
   const [challenge, setChallenge] = useState<string | null>(null);
   const [code, setCode] = useState('');
+  const [change, setChange] = useState<string | null>(null);
+  const [own, setOwn] = useState('');
+  const [again, setAgain] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
+  // Testing only: empty unless QUICK_LOGIN is on and this is the computer that runs the system
+  const [quick, setQuick] = useState<string[]>([]);
+  useEffect(() => {
+    api<string[]>('/auth/quick-login', { auth: false }).then(setQuick, () => {});
+  }, []);
+
+  const quickSignIn = async (name: string) => {
     setBusy(true);
     setError('');
     try {
-      const answer = challenge
+      await signIn(await api<Tokens>('/auth/quick-login', { method: 'POST', auth: false, body: { login_name: name } }));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (change && own !== again) return setError(t('The two passwords are not the same.'));
+    setBusy(true);
+    setError('');
+    try {
+      const answer = change
+        ? await api('/auth/first-password', { method: 'POST', auth: false, body: { change_token: change, new_password: own } })
+        : challenge
         ? await api('/auth/challenge', { method: 'POST', auth: false, body: { challenge_token: challenge, code } })
         : await api('/auth/login', { method: 'POST', auth: false, body: { login_name: login.trim(), password, trust_device: true, device_token: deviceToken() } });
-      if (answer.mfa_required) {
+      if (answer.password_change_required) {
+        setChange(answer.change_token);
+        setChallenge(null);
+        setPassword('');
+      } else if (answer.mfa_required) {
         setChallenge(answer.challenge_token);
         setPassword('');
       } else {
         await signIn(answer as Tokens);
       }
     } catch (err) {
+      // A step that expired starts again from the first screen
+      if (err instanceof ApiError && err.code === 'INVALID_CHALLENGE') {
+        setChange(null);
+        setChallenge(null);
+      }
       setError(errorText(err));
     } finally {
       setBusy(false);
@@ -198,12 +231,21 @@ function PasswordSignIn({ onNames }: { onNames?: () => void }) {
 
   return (
     <CardPage>
-      <h1 className="text-xl font-bold text-zinc-950">{t(challenge ? 'Enter your code' : 'Staff sign in')}</h1>
+      <h1 className="text-xl font-bold text-zinc-950">{t(change ? 'Choose your own password' : challenge ? 'Enter your code' : 'Staff sign in')}</h1>
       <p className="mt-1 text-sm text-zinc-600">
-        {t(challenge ? 'Type the 6-digit code from your authenticator app.' : 'Use the same account as in the back office.')}
+        {t(change ? 'At least 8 characters, with letters and digits or signs. Nobody else should know it.' : challenge ? 'Type the 6-digit code from your authenticator app.' : 'Use the same account as in the back office.')}
       </p>
       <form onSubmit={submit} className="mt-6 space-y-4">
-        {challenge ? (
+        {change ? (
+          <>
+            <Field label={t('New password')}>
+              <input className={inputClass} type="password" autoComplete="new-password" minLength={8} value={own} onChange={(e) => setOwn(e.target.value)} autoFocus required />
+            </Field>
+            <Field label={t('Repeat the new password')}>
+              <input className={inputClass} type="password" autoComplete="new-password" minLength={8} value={again} onChange={(e) => setAgain(e.target.value)} required />
+            </Field>
+          </>
+        ) : challenge ? (
           <Field label={t('6-digit code')}>
             <input
               className={`${inputClass} text-center text-2xl tracking-[0.4em] tabular-nums`}
@@ -250,12 +292,24 @@ function PasswordSignIn({ onNames }: { onNames?: () => void }) {
             {t('Back')}
           </Button>
         )}
-        {onNames && !challenge && (
+        {onNames && !challenge && !change && (
           <Button tone="soft" className="w-full" onClick={onNames}>
             <Users className="w-4 h-4" /> {t('Show the names')}
           </Button>
         )}
       </form>
+      {quick.length > 0 && !challenge && !change && (
+        <div className="mt-6 border-t border-zinc-200 pt-4">
+          <p className="mb-2 text-xs text-zinc-600">{t('For testing, on this computer only: sign in with one tap')}</p>
+          <div className="flex flex-wrap gap-2">
+            {quick.map((name) => (
+              <Button key={name} tone="outline" disabled={busy} onClick={() => void quickSignIn(name)}>
+                {name}
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
     </CardPage>
   );
 }

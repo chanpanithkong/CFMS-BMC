@@ -1,23 +1,12 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ChefHat, Coffee, KeyRound, Package, ReceiptText, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { LanguageMenu } from "@/components/language-menu";
 import { Badge, Button, FieldLabel, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
-
-const DEMO_ROLES = [
-  { label: "Administrator", login: "admin" },
-  { label: "Cashier", login: "cashier" },
-  { label: "Server", login: "server" },
-  { label: "Barista", login: "barista" },
-  { label: "Supervisor", login: "supervisor" },
-  { label: "Finance", login: "finance" },
-  { label: "Inventory", login: "stock" },
-  { label: "Auditor", login: "auditor" },
-];
 
 const FEATURES = [
   { icon: Coffee, title: "Fast counter and table service", text: "Take orders, split bills and accept US dollars or riel." },
@@ -30,41 +19,70 @@ export default function LoginPage() {
   const router = useRouter();
   const { applySessionBundle, tr } = useAuth();
 
-  const [loginName, setLoginName] = useState("admin");
-  const [password, setPassword] = useState("Admin@2026!");
+  const [loginName, setLoginName] = useState("");
+  const [password, setPassword] = useState("");
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
+  const [changeToken, setChangeToken] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [repeated, setRepeated] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  // Testing only: empty unless QUICK_LOGIN is on and this is the computer that runs the system
+  const [quick, setQuick] = useState<string[]>([]);
+  useEffect(() => {
+    apiFetch("/auth/quick-login", { skipAuth: true })
+      .then((res) => setQuick(res.data || []))
+      .catch(() => {});
+  }, []);
+
+  const quickLogin = async (name: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      const { data } = await apiFetch("/auth/quick-login", { method: "POST", skipAuth: true, body: JSON.stringify({ login_name: name }) });
+      applySessionBundle(data);
+      router.replace("/");
+    } catch (err: any) {
+      setError(tr(err?.message || "Authentication failed"));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError("");
     try {
-      if (challengeToken) {
-        const res = await apiFetch("/auth/challenge", {
-          method: "POST",
-          skipAuth: true,
-          body: JSON.stringify({ challenge_token: challengeToken, code: totpCode }),
-        });
-        applySessionBundle(res.data);
-        router.replace("/");
+      if (changeToken && newPassword !== repeated) {
+        setError(tr("The two passwords are not the same."));
+        return;
+      }
+      const [path, body] = changeToken
+        ? ["/auth/first-password", { change_token: changeToken, new_password: newPassword }]
+        : challengeToken
+          ? ["/auth/challenge", { challenge_token: challengeToken, code: totpCode }]
+          : ["/auth/login", { login_name: loginName, password }];
+      const { data } = await apiFetch(path as string, { method: "POST", skipAuth: true, body: JSON.stringify(body) });
+      if (data.password_change_required) {
+        setChangeToken(data.change_token);
+        setChallengeToken(null);
+        setPassword("");
+      } else if (data.mfa_required) {
+        setChallengeToken(data.challenge_token);
       } else {
-        const res = await apiFetch("/auth/login", {
-          method: "POST",
-          skipAuth: true,
-          body: JSON.stringify({ login_name: loginName, password }),
-        });
-        if (res?.data?.mfa_required) {
-          setChallengeToken(res.data.challenge_token);
-        } else {
-          applySessionBundle(res.data);
-          router.replace("/");
-        }
+        applySessionBundle(data);
+        router.replace("/");
       }
     } catch (err: any) {
-      setError(err?.message || "Authentication failed");
+      // A step that expired starts again from the first screen
+      if (err?.code === "INVALID_CHALLENGE") {
+        setChangeToken(null);
+        setChallengeToken(null);
+      }
+      setError(tr(err?.message || "Authentication failed"));
     } finally {
       setBusy(false);
     }
@@ -120,14 +138,30 @@ export default function LoginPage() {
             </div>
           ) : null}
 
-          {!challengeToken ? (
+          {changeToken ? (
+            <>
+              <p className="khmer-safe text-sm text-muted-foreground">
+                {tr("Choose your own password: at least 8 characters, with letters and digits or signs. Nobody else should know it.")}
+              </p>
+              <div>
+                <FieldLabel required>New Password</FieldLabel>
+                <Input autoFocus type="password" autoComplete="new-password" minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} required />
+              </div>
+              <div>
+                <FieldLabel required>Repeat New Password</FieldLabel>
+                <Input type="password" autoComplete="new-password" minLength={8} value={repeated} onChange={(e) => setRepeated(e.target.value)} required />
+              </div>
+            </>
+          ) : !challengeToken ? (
             <>
               <div>
                 <FieldLabel required>Staff Login Name</FieldLabel>
                 <Input
                   value={loginName}
                   onChange={(e) => setLoginName(e.target.value)}
-                  placeholder="Enter login name (e.g. admin or cashier)"
+                  placeholder="Enter login name"
+                  autoComplete="username"
+                  autoCapitalize="none"
                   required
                 />
               </div>
@@ -138,6 +172,7 @@ export default function LoginPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter password"
+                  autoComplete="current-password"
                   required
                 />
               </div>
@@ -163,36 +198,22 @@ export default function LoginPage() {
 
           <Button type="submit" size="lg" className="w-full" disabled={busy}>
             {challengeToken ? <ShieldCheck className="h-4 w-4" /> : <KeyRound className="h-4 w-4" />}
-            {busy ? tr("Authenticating...") : challengeToken ? tr("Verify 2FA Code") : tr("Sign In")}
+            {busy ? tr("Authenticating...") : changeToken ? tr("Save and Sign In") : challengeToken ? tr("Verify 2FA Code") : tr("Sign In")}
           </Button>
-
-          {!challengeToken ? (
-            <div className="border-t border-border pt-4">
-              <p className="khmer-safe mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                {tr("Quick Staff Profile Select")}
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {DEMO_ROLES.map((r) => (
-                  <button
-                    key={r.login}
-                    type="button"
-                    onClick={() => {
-                      setLoginName(r.login);
-                      setPassword("Admin@2026!");
-                    }}
-                    className={`khmer-safe rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
-                      loginName === r.login
-                        ? "border-primary bg-accent text-primary"
-                        : "border-border bg-muted/40 text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    {tr(r.label)}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
         </form>
+
+        {quick.length && !changeToken && !challengeToken ? (
+          <div className="mt-6 border-t border-border pt-4">
+            <p className="khmer-safe mb-2 text-xs text-muted-foreground">{tr("For testing, on this computer only: sign in with one click")}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {quick.map((name) => (
+                <Button key={name} variant="outline" size="sm" disabled={busy} onClick={() => void quickLogin(name)}>
+                  {name}
+                </Button>
+              ))}
+            </div>
+          </div>
+        ) : null}
         </div>
       </main>
     </div>

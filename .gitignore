@@ -48,6 +48,7 @@ backups/
 *.dump
 *.dump.gz
 *.sql.gz
+nginx/certs/
 nginx/certs/*.pem
 nginx/certs/*.key
 nginx/certs/*.crt

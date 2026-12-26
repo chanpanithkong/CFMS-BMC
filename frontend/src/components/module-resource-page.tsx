@@ -47,6 +47,8 @@ export interface ActionSpec {
   tone?: "primary" | "secondary" | "danger" | "success" | "outline";
   defaultBody?: Record<string, unknown>;
   requiresReason?: boolean;
+  /** Asks for a yes first and says what will happen. */
+  note?: string;
   /** Details the person has to enter before the action runs. */
   prompts?: FieldSpec[];
   /** Record states in which the action is offered; omit to offer it always. */
@@ -141,7 +143,15 @@ export const SRS_RESOURCE_REGISTRY: Record<string, ResourceConfig> = {
       { key: "password", label: "Initial Password", required: true, type: "password" },
       { key: "discount_ceiling", label: "Discount Ceiling ($)", type: "number", defaultValue: "1.00" },
     ],
-    rowActions: [{ label: "Suspend", pathSuffix: "disable", tone: "danger", requiresReason: true }],
+    rowActions: [
+      {
+        label: "New Password",
+        pathSuffix: "reset-password",
+        tone: "secondary",
+        note: "This person is signed out everywhere and gets a temporary password. At the next sign-in they choose their own.",
+      },
+      { label: "Suspend", pathSuffix: "disable", tone: "danger", requiresReason: true },
+    ],
   },
   "iam/grants": {
     srsScreenId: "UI-IAM-04",
@@ -1575,6 +1585,7 @@ export function ModuleResourceExplorer({
   const [lookups, setLookups] = useState<Record<string, { value: string; label: string }[]>>({});
 
   // Action that waits for a reason or other details
+  const [temporary, setTemporary] = useState<{ login_name: string; temporary_password: string } | null>(null);
   const [pendingAction, setPendingAction] = useState<{ rowId: string; act: ActionSpec } | null>(null);
   const [actionValues, setActionValues] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState("");
@@ -1696,7 +1707,7 @@ export function ModuleResourceExplorer({
   ];
 
   const startRowAction = (rowId: string, act: ActionSpec) => {
-    if (actionFields(act).length === 0) {
+    if (actionFields(act).length === 0 && !act.note) {
       void executeRowAction(rowId, act, {});
       return;
     }
@@ -1717,11 +1728,12 @@ export function ModuleResourceExplorer({
       const url = act.collectionAction
         ? `${config.endpoint}/${act.pathSuffix}`
         : `${config.endpoint}/${rowId}/${act.pathSuffix}`;
-      await apiFetch(url, {
+      const res = await apiFetch(url, {
         method: "POST",
         body: JSON.stringify(body),
       });
       setPendingAction(null);
+      if (res?.data?.temporary_password) setTemporary(res.data);
       setBanner({ tone: "success", text: `${tr(act.label)}: ${tr("completed")}` });
       await loadList();
       if (inspected?.id === rowId) {
@@ -1729,7 +1741,7 @@ export function ModuleResourceExplorer({
       }
     } catch (err: any) {
       const text = err?.message || tr("The action could not be completed.");
-      if (actionFields(act).length > 0) setActionError(text);
+      if (actionFields(act).length > 0 || act.note) setActionError(text);
       else setBanner({ tone: "danger", text });
     }
   };
@@ -1990,12 +2002,29 @@ export function ModuleResourceExplorer({
         </form>
       </Modal>
 
+      <Modal open={Boolean(temporary)} onClose={() => setTemporary(null)} title="Temporary Password" maxWidth="max-w-md">
+        {temporary ? (
+          <div className="space-y-3">
+            <p className="khmer-safe text-sm text-muted-foreground">
+              {tr("Give this to the person yourself. It is shown only once and works until they choose their own password.")}
+            </p>
+            <div className="rounded-lg border border-border bg-muted/40 p-4 text-center">
+              <p className="text-sm font-semibold text-foreground">{temporary.login_name}</p>
+              <p className="mt-1 select-all font-mono text-xl font-bold tracking-wide text-foreground">{temporary.temporary_password}</p>
+            </div>
+            <div className="flex justify-end">
+              <Button onClick={() => setTemporary(null)}>{tr("Done")}</Button>
+            </div>
+          </div>
+        ) : null}
+      </Modal>
+
       {/* Reason or details for an action */}
       <Modal
         open={Boolean(pendingAction)}
         onClose={() => setPendingAction(null)}
         title={pendingAction?.act.label || ""}
-        subtitle="What you enter here is kept in the activity history"
+        subtitle={pendingAction?.act.note ? undefined : "What you enter here is kept in the activity history"}
       >
         {pendingAction ? (
           <form
@@ -2008,6 +2037,7 @@ export function ModuleResourceExplorer({
             {actionError ? (
               <div className="khmer-safe rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">{actionError}</div>
             ) : null}
+            {pendingAction.act.note ? <p className="khmer-safe text-sm text-muted-foreground">{tr(pendingAction.act.note)}</p> : null}
             {actionFields(pendingAction.act).map((f) => (
               <div key={f.key}>
                 <FieldLabel required={f.required}>{f.label}</FieldLabel>

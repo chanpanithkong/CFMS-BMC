@@ -16,7 +16,7 @@ from app.core.database import Base, get_db
 from app.core.deps import CurrentUserContext, get_current_user, require_permission
 from app.core.exceptions import AppError
 from app.core.rbac import DEFAULT_RBAC_MATRIX, MODULES, PERMISSION_ACTIONS, PERMISSION_CATALOGUE, ROLE_DEFINITIONS
-from app.core.security import hash_password
+from app.core.security import hash_password, temporary_password
 from app.models.bil_pay_fin import Check, FxRate, Journal, Receipt
 from app.models.flr_ord_kds import Order, Station
 from app.models.iam_mnu_prc import (
@@ -412,6 +412,7 @@ async def create_user(
         full_name_km=str(payload.get("full_name_km") or ""),
         email=str(payload.get("email") or f"{lname}@ictbmc-cafe.com.kh"),
         password_hash=hash_password(raw_pw),
+        must_change_password=True,
         enabled=bool(payload.get("enabled", True)),
         # Staff turn this on themselves, by pairing their own authenticator.
         mfa_enabled=False,
@@ -475,11 +476,33 @@ async def update_user(
     if payload.get("password"):
         check_password_strength(str(payload["password"]))
         usr.password_hash = hash_password(str(payload["password"]))
+        usr.must_change_password = usr.id != ctx.user.id
         await revoke_sessions(db, usr.id, keep=ctx.session_id)
         await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "PASSWORD_RESET", str(usr.id), {"login_name": usr.login_name})
     usr.row_version += 1
     await db.commit()
     return ok(serialize_model(usr))
+
+
+@router.post("/users/{user_id}/reset-password")
+async def reset_user_password(
+    user_id: uuid.UUID,
+    ctx: CurrentUserContext = Depends(require_permission("iam.users:U")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Gives a random temporary password, shown once. The person must choose their own at the next sign-in."""
+    usr = (await db.execute(select(User).where(User.id == user_id, User.tenant_id == ctx.tenant_id))).scalar_one_or_none()
+    if not usr:
+        raise AppError(404, "NOT_FOUND", "User not found.")
+    _refuse_own_account(ctx, usr)
+    temporary = temporary_password()
+    usr.password_hash, usr.must_change_password = hash_password(temporary), True
+    usr.failed_attempts, usr.locked_until = 0, None
+    usr.row_version += 1
+    await revoke_sessions(db, usr.id)
+    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "PASSWORD_RESET", str(usr.id), {"login_name": usr.login_name})
+    await db.commit()
+    return ok({"login_name": usr.login_name, "temporary_password": temporary})
 
 
 def _refuse_own_account(ctx: CurrentUserContext, usr: User) -> None:

@@ -41,6 +41,11 @@ const ERRORS: Record<string, string> = {
   WEAK_PIN: 'This PIN is too easy to guess. Choose another one.',
   ACCOUNT_LOCKED: 'Too many wrong tries. Wait 15 minutes and try again.',
   INVALID_CREDENTIALS: 'The login name or password is not correct.',
+  DEMO_PASSWORD_BLOCKED: 'The demo password no longer works. Ask an administrator for a new password.',
+  DEMO_PASSWORD: 'This is the published demo password. Choose another one.',
+  WEAK_PASSWORD: 'The password needs at least 8 characters, with letters and digits or signs.',
+  SAME_PASSWORD: 'Choose a password that differs from the temporary one.',
+  INVALID_CHALLENGE: 'This step has expired. Sign in again.',
 };
 
 const I18nContext = createContext({

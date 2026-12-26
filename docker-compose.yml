@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-cfms}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cfms_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run ops/setup.ps1 first}
       POSTGRES_DB: ${POSTGRES_DB:-cfms_bmc}
       TZ: ${TZ:-Asia/Phnom_Penh}
     ports:
@@ -31,7 +31,7 @@ services:
     environment: &backup_env
       PGHOST: postgres
       PGUSER: ${POSTGRES_USER:-cfms}
-      PGPASSWORD: ${POSTGRES_PASSWORD:-cfms_secret}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run ops/setup.ps1 first}
       PGDATABASE: ${POSTGRES_DB:-cfms_bmc}
       BUCKET: ${MINIO_BUCKET:-cfms-artifacts}
       BACKUP_EVERY_MINUTES: ${BACKUP_EVERY_MINUTES:-10}
@@ -72,7 +72,7 @@ services:
     restart: unless-stopped
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Run ops/setup.ps1 first}
       MINIO_DEFAULT_BUCKETS: ${MINIO_BUCKET:-cfms-artifacts}
     # Stored files are reached through nginx only
     expose:
@@ -97,9 +97,11 @@ services:
       minio:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-cfms}:${POSTGRES_PASSWORD:-cfms_secret}@postgres:5432/${POSTGRES_DB:-cfms_bmc}
-      SYNC_DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-cfms}:${POSTGRES_PASSWORD:-cfms_secret}@postgres:5432/${POSTGRES_DB:-cfms_bmc}
-      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-cfms-bmc-enterprise-jwt-secret-key-2026-prod-ready}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-cfms}:${POSTGRES_PASSWORD:?Run ops/setup.ps1 first}@postgres:5432/${POSTGRES_DB:-cfms_bmc}
+      SYNC_DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-cfms}:${POSTGRES_PASSWORD:?Run ops/setup.ps1 first}@postgres:5432/${POSTGRES_DB:-cfms_bmc}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Run ops/setup.ps1 first}
+      ALLOW_DEMO_LOGINS: ${ALLOW_DEMO_LOGINS:-false}
+      QUICK_LOGIN: ${QUICK_LOGIN:-false}
       DEFAULT_ZONE: ${DEFAULT_ZONE:-Asia/Phnom_Penh}
       TRADING_CUTOFF: ${TRADING_CUTOFF:-04:00}
       DEFAULT_USD_TO_KHR: ${DEFAULT_USD_TO_KHR:-4000.0}
@@ -111,8 +113,8 @@ services:
       MESSAGING_SECRET_KEY: ${MESSAGING_SECRET_KEY:-}
       MINIO_ENDPOINT: minio:9000
       MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-localhost:${NGINX_PORT:-8081}}
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
       MINIO_BUCKET: ${MINIO_BUCKET:-cfms-artifacts}
       MINIO_SECURE: ${MINIO_SECURE:-false}
       BACKUP_DIR: /backups
@@ -185,9 +187,12 @@ services:
       frontoffice:
         condition: service_healthy
     ports:
-      - "${NGINX_PORT:-8081}:80"
+      # Plain http for this computer only; every other device uses https, so no password crosses the Wi-Fi in the clear
+      - "127.0.0.1:${NGINX_PORT:-8081}:80"
+      - "${HTTPS_PORT:-8443}:443"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${CERT_FOLDER:-./nginx/certs}:/etc/nginx/certs:ro
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/health/ready >/dev/null 2>&1 || exit 1"]
       interval: 10s

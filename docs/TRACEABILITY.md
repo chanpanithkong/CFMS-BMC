@@ -233,9 +233,13 @@ Items not listed here are covered by the tests above or by the code they name. T
 | SEC-04 Station scope | partial | Kitchen roles see preparation data only: no prices, contacts or payments. | Staff are not tied to one station. The SRS data model has no field for it. |
 | SEC-07 Service identities | partial | The housekeeping worker runs inside the backend process. | It has no separate restricted database account. |
 | SEC-09 Second factor | needs a setting | Enforced for administration when the account has 2FA or the merchant setting is on. | Turn on the merchant setting before go-live. |
-| SEC-25 Retention | deferred | Database backups are pruned after 14 days. | Retention periods by record class need business approval first. |
-| SEC-26 Encrypted transport | needs setup | `nginx/nginx.tls.conf` is supplied. | Certificates and the production host. |
-| SEC-27, SEC-30, NFR-18, NFR-41, NFR-42 | deferred | Secrets come from the environment; daily backups run in `pg_backup`. | Secret rotation, restore and rollback rehearsals. A daily backup does not meet the 15-minute recovery point; that needs WAL archiving. |
+| SEC-25 Retention | deferred | Backups are kept for 14 days. | Retention periods by record class need business approval first. |
+| SEC-26 Encrypted transport | done | https for every other device, plain http only on the computer itself (`nginx/nginx.conf`, `ops/setup.ps1`, `app/make_certificate.py`). | The certificate is the café's own; each device must trust it once. `nginx/nginx.tls.conf` is for a public domain. |
+| NFR-41 Recovery point | done | A checked backup every 10 minutes when data changed, a second copy in `BACKUP_FOLDER`, a warning after one hour without one (`ops/backup.sh`, `test_backups.py`). | The second copy protects against a broken disk only when `BACKUP_FOLDER` is on another disk. |
+| NFR-42 Recovery time | partial | `ops/restore.ps1` restored orders, bills and pictures of a 25,730-order system into a separate copy on 2026-12-26; it was working again after 64 seconds. A practice restore runs every day. | The pilot exercise on the outlet's own computer. |
+| SEC-30 Restore isolation | done | The daily practice restore runs in a throwaway server without network or application. `MESSAGING_ENABLED=false` for practice copies. |  |
+| SEC-27 Secrets | partial | Random secrets in `.env`; the server refuses published ones; the demo password opens nothing; temporary passwords must be replaced (`test_own_passwords.py`). | A regular rotation date and an owner. |
+| NFR-18 Schema upgrades | deferred | Migrations run at start. | An upgrade rollback rehearsal. |
 | NFR-01 to NFR-08, NFR-16 Performance and availability | deferred | Not measured. | Load tests need the pilot hardware and data volume. |
 | NFR-14, NFR-15 Recovery after disconnect | partial | Orders, checks and applied payments are stored on the server and reload on reconnect. | Timed fault drills. |
 | NFR-19 to NFR-25 Usability and accessibility | deferred | Status labels are shown as text as well as colour. | Trials with trained staff, a keyboard-only run, and the approved devices. |

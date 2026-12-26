@@ -1,4 +1,6 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 from typing import Any
 import uuid
 from fastapi import APIRouter, Body, Depends, Request
@@ -12,12 +14,14 @@ from app.core.exceptions import AppError
 from app.core.security import (
     create_access_token,
     create_mfa_challenge_token,
+    create_password_change_token,
     create_refresh_token,
     decode_token,
     generate_totp_secret,
     get_totp_uri,
     hash_password,
     hash_refresh_token,
+    is_demo_password,
     verify_password,
     verify_totp_code,
 )
@@ -51,6 +55,8 @@ async def end_session_family(db: AsyncSession, raw_refresh: str) -> None:
 def check_password_strength(password: str) -> None:
     if len(password) < 8 or password.isalpha() or password.isdigit():
         raise AppError(422, "WEAK_PASSWORD", "The password needs at least 8 characters, with letters and digits or signs.")
+    if is_demo_password(password):
+        raise AppError(422, "DEMO_PASSWORD", "This is the published demo password. Choose another one.")
 
 
 def _aware(value: datetime) -> datetime:
@@ -240,6 +246,10 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
     if not verify_password(password, user.password_hash):
         await _count_failure(db, request, user, "failed")
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid login name or password.")
+    if is_demo_password(password):
+        await _log_sign_in(db, request, user.tenant_id, user, login_name, "failed", "Demo password")
+        await db.commit()
+        raise AppError(403, "DEMO_PASSWORD_BLOCKED", "The demo password no longer works. Ask an administrator for a new password.")
 
     outlet_uuid = uuid.UUID(str(raw_outlet_id)) if raw_outlet_id else None
     terminal_uuid = uuid.UUID(str(raw_terminal_id)) if raw_terminal_id else None
@@ -269,11 +279,51 @@ async def login(request: Request, payload: dict[str, Any] = Body(...), db: Async
 
     user.failed_attempts = 0
     user.locked_until = None
+    if user.must_change_password:
+        return await _ask_for_own_password(db, user, mfa_verified, outlet_uuid)
     bundle = await _issue_session_bundle(db, user, mfa_verified, outlet_uuid, terminal_uuid, request)
     has_pin = await password_was_used(db, user)
     if payload.get("trust_device") and has_pin:
         bundle["device_token"] = await trust_device(db, user, payload.get("device_token"))
     await _log_sign_in(db, request, user.tenant_id, user, login_name, "success")
+    await db.commit()
+    return ok(bundle)
+
+
+async def _ask_for_own_password(db: AsyncSession, user: User, mfa_verified: bool, outlet_id: uuid.UUID | None) -> dict[str, Any]:
+    await db.commit()
+    token = create_password_change_token(str(user.id), user.password_hash, mfa_verified, str(outlet_id) if outlet_id else None)
+    return ok({"password_change_required": True, "change_token": token, "login_name": user.login_name})
+
+
+@router.post("/auth/first-password")
+async def choose_first_password(request: Request, payload: dict[str, Any] = Body(...), db: AsyncSession = Depends(get_db)):
+    """After signing in with a temporary password: the person chooses their own and is signed in."""
+    refused = AppError(401, "INVALID_CHALLENGE", "This step has expired. Sign in again with the temporary password.")
+    try:
+        claims = decode_token(str(payload.get("change_token") or ""))
+    except ValueError:
+        raise refused
+    if claims.get("type") != "password_change":
+        raise refused
+    user = (await db.execute(select(User).where(User.id == uuid.UUID(str(claims["sub"]))).with_for_update())).scalar_one_or_none()
+    if (
+        not user
+        or not user.enabled
+        or not user.must_change_password
+        or not hmac.compare_digest(str(claims.get("pw")), hashlib.sha256(user.password_hash.encode()).hexdigest()[:24])
+    ):
+        raise refused
+    new_pw = str(payload.get("new_password") or "")
+    check_password_strength(new_pw)
+    if verify_password(new_pw, user.password_hash):
+        raise AppError(422, "SAME_PASSWORD", "Choose a password that differs from the temporary one.")
+    user.password_hash, user.must_change_password = hash_password(new_pw), False
+    user.row_version += 1
+    await revoke_sessions(db, user.id)
+    bundle = await _issue_session_bundle(db, user, bool(claims.get("mfa_verified")), uuid.UUID(str(claims["outlet_id"])) if claims.get("outlet_id") else None, None, request)
+    await _log_sign_in(db, request, user.tenant_id, user, user.login_name, "success", "Own password chosen")
+    await record_audit_event(db, user.tenant_id, user.login_name, "PASSWORD_CHANGED", str(user.id), {"changed": True})
     await db.commit()
     return ok(bundle)
 
@@ -305,6 +355,8 @@ async def verify_mfa_challenge(request: Request, payload: dict[str, Any] = Body(
     user.failed_attempts = 0
 
     outlet_uuid = uuid.UUID(str(claims["outlet_id"])) if claims.get("outlet_id") else None
+    if user.must_change_password:
+        return await _ask_for_own_password(db, user, True, outlet_uuid)
     bundle = await _issue_session_bundle(db, user, True, outlet_uuid, None, request)
     await _log_sign_in(db, request, user.tenant_id, user, user.login_name, "success", "Second factor")
     await db.commit()
@@ -452,7 +504,7 @@ async def change_own_password(
     if not verify_password(cur_pw, ctx.user.password_hash):
         raise AppError(400, "INVALID_PASSWORD", "Current password is incorrect.")
     check_password_strength(new_pw)
-    ctx.user.password_hash = hash_password(new_pw)
+    ctx.user.password_hash, ctx.user.must_change_password = hash_password(new_pw), False
     await revoke_sessions(db, ctx.user.id, keep=ctx.session_id)
     ctx.user.row_version += 1
     await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "PASSWORD_CHANGED", str(ctx.user.id), {"changed": True})

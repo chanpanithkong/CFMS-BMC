@@ -35,5 +35,5 @@ try {
     docker compose --progress quiet up -d --no-build --no-deps minio backend pg_backup
 }
 if ($code -ne 0) { Write-Host 'The restore did not finish. Read the message above.'; exit 1 }
-Write-Host 'Done. The system is starting and is ready in about a minute. Check the latest orders before you go on.'
+Write-Host 'Done. The system is starting and is ready in about a minute. Everybody signs in again, with the password from that time. Check the latest orders before you go on.'
 if (-not $Undo) { Write-Host 'To go back: powershell -ExecutionPolicy Bypass -File ops\restore.ps1 -Undo' }

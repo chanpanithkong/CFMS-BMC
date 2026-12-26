@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.rbac import DEFAULT_RBAC_MATRIX, MODULES, ROLE_DEFINITIONS
-from app.core.security import hash_password
+from app.core.security import DEMO_PASSWORD, hash_password
 from app.models.bil_pay_fin import CashEntry, Check, CheckLine, FxRate, Receipt, Shift, Tender
 from app.models.flr_ord_kds import Area, DiningTable, LineOption, Order, OrderLine, Station, TableSession, Ticket, TicketItem
 from app.models.iam_mnu_prc import (
@@ -53,7 +53,7 @@ async def seed_initial_data(db: AsyncSession) -> dict[str, str]:
         return {"status": "already_seeded", "tenant_id": str(existing_tenant.id)}
 
     now = datetime.now(timezone.utc)
-    pw_hash = hash_password("Admin@2026!")
+    pw_hash = hash_password(DEMO_PASSWORD)
 
     # 1. Tenant
     tenant = Tenant(

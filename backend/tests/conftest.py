@@ -3,6 +3,7 @@ import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["AUTO_SEED"] = "false"
+os.environ["ALLOW_DEMO_LOGINS"] = "true"
 os.environ["PAYMENT_WEBHOOK_SECRET"] = "test-only-webhook-secret"
 os.environ["PAYMENT_TEST_MODE"] = "true"
 

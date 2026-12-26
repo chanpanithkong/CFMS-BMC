@@ -2,7 +2,7 @@
 
 The app the staff use on a tablet or phone: tables, orders, the kitchen queue, payments and the cash drawer. It uses the same accounts, permissions and data as the back office, in English and Khmer.
 
-Open it at **http://localhost:8081/frontoffice** once `docker compose up -d --build` has run. On a tablet, use the address of the computer instead of `localhost`, and "Add to home screen" to open it like an app.
+Open it at **http://localhost:8081/frontoffice** once `docker compose up -d --build` has run. On a tablet, use the `https://` address that `ops/setup.ps1` shows instead of `localhost`, and "Add to home screen" to open it like an app.
 
 ## Who sees what
 

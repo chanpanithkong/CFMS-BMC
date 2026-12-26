@@ -1253,5 +1253,22 @@
   "The pictures and documents could not be saved.": "មិនអាចបម្រុងទុករូបភាព និងឯកសារបានទេ។",
   "The practice restore failed.": "ការសាកស្តារឡើងវិញបានបរាជ័យ។",
   "The backup folder is not connected.": "ថតបម្រុងទុកមិនបានភ្ជាប់ទេ។",
-  "The copy to the backup folder failed. Check that the disk is connected and has free space.": "ការចម្លងទៅថតបម្រុងទុកបានបរាជ័យ។ សូមពិនិត្យថាថាសបានភ្ជាប់ និងមានទំហំទំនេរ។"
+  "The copy to the backup folder failed. Check that the disk is connected and has free space.": "ការចម្លងទៅថតបម្រុងទុកបានបរាជ័យ។ សូមពិនិត្យថាថាសបានភ្ជាប់ និងមានទំហំទំនេរ។",
+  "The two passwords are not the same.": "ពាក្យសម្ងាត់ទាំងពីរមិនដូចគ្នាទេ។",
+  "The demo password no longer works. Ask an administrator for a new password.": "ពាក្យសម្ងាត់សាកល្បងលែងប្រើបានហើយ។ សូមសុំពាក្យសម្ងាត់ថ្មីពីអ្នកគ្រប់គ្រង។",
+  "This is the published demo password. Choose another one.": "នេះជាពាក្យសម្ងាត់សាកល្បងដែលគេដឹងជាសាធារណៈ។ សូមជ្រើសរើសមួយផ្សេងទៀត។",
+  "The password needs at least 8 characters, with letters and digits or signs.": "ពាក្យសម្ងាត់ត្រូវមានយ៉ាងតិច ៨ តួ មានអក្សរ និងលេខ ឬសញ្ញា។",
+  "Choose a password that differs from the temporary one.": "សូមជ្រើសរើសពាក្យសម្ងាត់ខុសពីពាក្យសម្ងាត់បណ្តោះអាសន្ន។",
+  "This step has expired. Sign in again with the temporary password.": "ជំហាននេះផុតកំណត់ហើយ។ សូមចូលប្រើម្តងទៀតដោយពាក្យសម្ងាត់បណ្តោះអាសន្ន។",
+  "Choose your own password: at least 8 characters, with letters and digits or signs. Nobody else should know it.": "ជ្រើសរើសពាក្យសម្ងាត់ផ្ទាល់ខ្លួន៖ យ៉ាងតិច ៨ តួ មានអក្សរ និងលេខ ឬសញ្ញា។ មិនត្រូវឱ្យអ្នកដទៃដឹងឡើយ។",
+  "Repeat New Password": "វាយពាក្យសម្ងាត់ថ្មីម្តងទៀត",
+  "Save and Sign In": "រក្សាទុក និងចូលប្រើ",
+  "Enter login name": "បញ្ចូលឈ្មោះចូលប្រើ",
+  "Temporary Password": "ពាក្យសម្ងាត់បណ្តោះអាសន្ន",
+  "Done": "រួចរាល់",
+  "This person is signed out everywhere and gets a temporary password. At the next sign-in they choose their own.": "បុគ្គលនេះនឹងត្រូវចាកចេញពីគ្រប់ឧបករណ៍ ហើយទទួលបានពាក្យសម្ងាត់បណ្តោះអាសន្ន។ ពេលចូលប្រើលើកក្រោយ គេជ្រើសរើសពាក្យសម្ងាត់ផ្ទាល់ខ្លួន។",
+  "Give this to the person yourself. It is shown only once and works until they choose their own password.": "សូមប្រគល់ឱ្យបុគ្គលនោះដោយផ្ទាល់។ វាបង្ហាញតែម្តង ហើយប្រើបានរហូតដល់គេជ្រើសរើសពាក្យសម្ងាត់ផ្ទាល់ខ្លួន។",
+  "Invalid login name or password.": "ឈ្មោះចូលប្រើ ឬពាក្យសម្ងាត់មិនត្រឹមត្រូវ។",
+  "Account temporarily locked due to repeated failed sign-in attempts.": "គណនីត្រូវបានចាក់សោបណ្តោះអាសន្ន ដោយសារការព្យាយាមចូលប្រើខុសច្រើនដង។",
+  "For testing, on this computer only: sign in with one click": "សម្រាប់សាកល្បង លើកុំព្យូទ័រនេះប៉ុណ្ណោះ៖ ចូលប្រើដោយចុចម្តង"
 }

@@ -2,7 +2,7 @@
 from sqlalchemy import select
 
 from app.models.iam_mnu_prc import LoginHistory, UserPin
-from tests.helpers import SEED_PASSWORD
+from tests.helpers import SEED_PASSWORD, choose_own_password
 
 PIN = "2580"
 
@@ -107,8 +107,9 @@ async def test_roles_with_a_second_factor_have_no_pin(api):
 async def test_new_password_suspension_and_removal_end_the_pin_on_devices(api):
     device = await _set(api)
     cashier = await _user_id(api, "cashier")
-    await api.patch(f"/users/{cashier}", "admin", {"password": "Another#2026"})
+    await api.patch(f"/users/{cashier}", "admin", {"password": "Temporary#2026"})
     assert await _people(api, device) == []
+    await choose_own_password(api, "cashier", "Temporary#2026", "Another#2026")
     await api.login("cashier", "Another#2026", trust_device=True)
     device = await _set_with(api, "Another#2026")
     assert len(await _people(api, device)) == 1

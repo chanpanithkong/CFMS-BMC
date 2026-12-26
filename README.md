@@ -39,6 +39,7 @@ CFMS-BMC/
 │   └── nginx.tls.conf           # Production TLS 1.2/1.3 + HSTS blueprint
 ├── docs/                        # SRS v1.0, TRACEABILITY.md and BUILD_PLAN.md
 ├── .env.example                 # Root Docker & application environment template
+├── ops/                         # Set-up, backup job and restore script
 └── docker-compose.yml           # postgres, pg_backup, minio, backend, frontend, frontoffice, nginx
 ```
 
@@ -46,32 +47,48 @@ CFMS-BMC/
 
 ## Quick Start (Docker Compose)
 
-1. **Prepare environment variables:**
-   ```bash
-   cp .env.example .env
+1. **Windows: run the set-up.** It makes `.env` with random secrets and the https certificate, then builds and starts all 7 services:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File ops\setup.ps1
    ```
-   Change the default secrets before any real use.
+   Elsewhere: copy `.env.example` to `.env`, fill in the empty secrets, run `docker compose build`, make the certificate with `docker compose run --rm --no-deps -v ./nginx/certs:/certs backend python -m app.make_certificate /certs <address of this computer>`, then `docker compose up -d`.
 
-2. **Build and start all 7 services:**
+2. **Choose the administrator's password.** Nobody can sign in before that:
    ```bash
-   docker compose up -d --build
-   docker compose ps
+   docker compose exec backend python -m app.set_password admin
    ```
+   Then give each person a temporary password in **Staff Accounts > New Password**. They choose their own at the first sign-in.
 
 3. **Open the live services:**
 
    | Service | URL | Notes |
    |---|---|---|
-   | **Web Application (nginx)** | http://localhost:8081 | The only entrance: UI, `/api/v1`, `/health/ready` and stored files |
+   | **Web Application (nginx)** | http://localhost:8081 on this computer, `https://<its address>:8443` on others | The only entrance: UI, `/api/v1`, `/health/ready` and stored files |
    | **Front office** | http://localhost:8081/frontoffice | For tablets and phones on the floor; see `frontoffice/README.md` |
-   | **API documentation** | http://localhost:8081/docs | Swagger, for development; remove its block from `nginx/nginx.conf` on a public server |
-   | **PostgreSQL 16** | `localhost:5433`, from this computer only | `cfms` / `cfms_secret` (DB: `cfms_bmc`) |
+   | **API documentation** | http://localhost:8081/docs | Swagger, on this computer only |
+   | **PostgreSQL 16** | `localhost:5433`, from this computer only | `cfms` and the password in `.env` (DB: `cfms_bmc`) |
+
+---
+
+### Quick sign-in while testing
+
+`QUICK_LOGIN=true` in `.env`, then `docker compose up -d backend`, shows one button per account on both sign-in pages. They sign in **without a password**, but only at `http://localhost:8081` on the computer that runs the system; no other device can use them. Set it back to `false` before real use.
+
+### Tablets and phones: trust the café's certificate once
+
+The system makes its own certificate, so each device asks about it until it trusts it. On the device, open `https://<address of the computer>:8443/cafe-certificate.crt`, then:
+
+- **Android:** Settings > Security > Encryption & credentials > Install a certificate > CA certificate.
+- **iPad and iPhone:** install the downloaded profile in Settings, then switch it on in General > About > Certificate Trust Settings.
+- **Windows:** open the file > Install Certificate > Current User > *Trusted Root Certification Authorities*.
+
+The certificate is valid only for this computer and private network addresses. `nginx/certs/ca.key` signs it: never share that file. Run `ops/setup.ps1` again when the computer's address changed or before the certificate ends (about 27 months); the devices need nothing new. Give the computer a fixed address in the router. Windows Firewall may ask to allow the connection; allow private networks only.
 
 ---
 
 ## Demo Staff Accounts
 
-When `AUTO_SEED=true`, the platform seeds two outlets (`PP01` BKK1 Flagship Café and `SR01` Siem Reap Riverside), paired terminals, menu items, modifiers, recipes, FEFO lots, worked orders, and **11 role-specific accounts** (all using password `Admin@2026!`):
+When `AUTO_SEED=true`, the platform seeds two outlets (`PP01` BKK1 Flagship Café and `SR01` Siem Reap Riverside), paired terminals, menu items, modifiers, recipes, FEFO lots, worked orders, and **11 role-specific accounts** (all using password `Admin@2026!`). **That password is public, so it works only with `ALLOW_DEMO_LOGINS=true`**, for development and demos:
 
 | Login Name | Role Code | Role Title | Default Outlet |
 |---|---|---|---|
@@ -176,11 +193,36 @@ pnpm exec tsc --noEmit
 pnpm dev
 ```
 
-### Automated PostgreSQL Backups (`pg_backup`)
+### Backups and restore
 
-The `pg_backup` container runs daily compressed `pg_dump -Fc | gzip` archives into the shared `pg_backups` volume (`/backups`) with automatic 14-day retention pruning:
+The `pg_backup` container ([`ops/backup.sh`](ops/backup.sh)) does this by itself:
+
+- **Every 10 minutes** it saves the whole database, if something was written since the last time, and the stored pictures and documents, if they changed. A file counts only after it was read back and holds the tables.
+- **It keeps** the last 12 backups, then one per hour for 24 hours, then one per day for 14 days.
+- **It copies** each new backup to a normal folder, `./backups` unless `BACKUP_FOLDER` in `.env` names another one. There it keeps fewer: the last 3, 6 hourly and 14 daily.
+- **Once a day it practises a restore** of the newest backup in a throwaway database server without network or application, so nothing can reach guests, the kitchen or a payment provider.
+- **It warns** once a day in the notifications, and by Telegram, SMS and so on if *Backup problems* is ticked there, when there was no good backup for an hour, the copy failed or the practice restore failed. *Settings > System & Backups* shows the state.
+- **After a total loss** the backups of the earlier database server move to a folder `earlier_…` and are never deleted automatically.
+
+**Point `BACKUP_FOLDER` at another disk** (a USB disk, or a folder that is copied elsewhere), then run `docker compose up -d pg_backup`. On the same disk, one broken disk takes the system and every backup. The files hold guest names and phone numbers and are not encrypted, so keep them private.
+
+**Keep a copy of `.env` somewhere safe.** It is not in the backups. Passwords from the time of the backup come back with a restore, and everybody signs in again. Without the same `JWT_SECRET_KEY` and `MESSAGING_SECRET_KEY`, staff PINs and saved message tokens must be entered again.
+
+Restore (Windows PowerShell). It asks for the backup and for the word RESTORE, saves the present data first and takes a minute or two:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ops\restore.ps1          # choose a backup from the list
+powershell -ExecutionPolicy Bypass -File ops\restore.ps1 -Undo    # go back to the data from before the last restore
+```
+
+On a new computer: get the project, put back `.env`, put the backup files into the backup folder, run `docker compose up -d --build`, wait until you can open the sign-in page, then run the restore. On a copy made for practice, set `MESSAGING_ENABLED=false` first so nobody gets real messages.
 
 ```bash
+docker compose exec pg_backup sh /ops/backup.sh now     # make a backup right away
+docker compose exec pg_backup sh /ops/backup.sh test    # practise a restore right away
+docker compose logs pg_backup                           # what it did
+```
+
 # List verified backup archives
 docker compose exec backend ls -lh /backups
 ```

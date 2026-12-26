@@ -116,14 +116,17 @@ async def test_02_iam_outlets_terminals_2fa_suspension_and_grant_expiry(client_a
             json={"user_id": temp_u["id"], "outlet_id": pp01_id, "role_code": "WAIT", "valid_until": expired_instant},
         )
     ).json()["data"]
-    cover_login = await _login(ac, "temp_cover")
+    first = (await ac.post("/api/v1/auth/login", json={"login_name": "temp_cover", "password": "Admin@2026!"})).json()["data"]
+    assert first["password_change_required"] and "access_token" not in first
+    own = await ac.post("/api/v1/auth/first-password", json={"change_token": first["change_token"], "new_password": "Cover#Own2026"})
+    cover_login = own.json()["data"]
     exp_try = await ac.get("/api/v1/orders", headers=_hdr(cover_login["access_token"], pp01_id))
     assert exp_try.status_code == 403
 
     # Extend grant, confirm access, then suspend user -> active session immediately invalidated (AC-005)
     future_instant = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
     await ac.post(f"/api/v1/grants/{g_exp['id']}/assign", headers=_hdr(tok, pp01_id), json={"valid_until": future_instant})
-    cover_login2 = await _login(ac, "temp_cover")
+    cover_login2 = await _login(ac, "temp_cover", "Cover#Own2026")
     ok_try = await ac.get("/api/v1/orders", headers=_hdr(cover_login2["access_token"], pp01_id))
     assert ok_try.status_code == 200
     await ac.post(f"/api/v1/users/{temp_u['id']}/disable", headers=_hdr(tok, pp01_id), json={"reason": "Suspended"})
