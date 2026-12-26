@@ -61,6 +61,7 @@ const ALERTS: Record<string, string> = {
   kitchen: "Late kitchen tickets",
   cash: "Drawer differences",
   pickup: "Orders ready",
+  system: "Backup problems",
 };
 
 const STATUS_TONE: Record<string, "success" | "warning" | "danger"> = { sent: "success", queued: "warning", sending: "warning", failed: "danger" };

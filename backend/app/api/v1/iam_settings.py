@@ -1,7 +1,6 @@
 from datetime import datetime, time, timezone
 from decimal import Decimal
 import json
-from pathlib import Path
 from typing import Any
 import uuid
 from zoneinfo import ZoneInfo
@@ -39,6 +38,7 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import AuditEvent, Customer, Ingredi
 from app.schemas.common import ok, serialize_model
 from app.services.common import record_audit_event
 from app.services import messaging
+from app.services.backups import backup_status, saved_backups
 from app.services.storage_service import check_minio_health
 
 router = APIRouter(tags=["M01 IAM, Settings & System"])
@@ -926,18 +926,7 @@ async def system_health_dashboard(ctx: CurrentUserContext = Depends(require_perm
     seqs = (await db.execute(select(DocumentSequence).where(DocumentSequence.tenant_id == ctx.tenant_id))).scalars().all()
     minio_status = check_minio_health()
 
-    backup_dir = Path(settings.BACKUP_DIR)
-    backup_files = []
-    if backup_dir.exists():
-        for f in sorted(backup_dir.glob("*.dump.gz"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
-            st = f.stat()
-            backup_files.append(
-                {
-                    "filename": f.name,
-                    "size_bytes": st.st_size,
-                    "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
-                }
-            )
+    backup_files = saved_backups()
 
     return ok(
         {
@@ -952,12 +941,7 @@ async def system_health_dashboard(ctx: CurrentUserContext = Depends(require_perm
             "integrations": {
                 "POSTGRES": {"online": True, "tables": len(Base.metadata.tables)},
                 "MINIO": minio_status,
-                "PG_BACKUP": {
-                    "online": len(backup_files) > 0 or backup_dir.exists(),
-                    "backup_count": len(backup_files),
-                    "latest": backup_files[0] if backup_files else None,
-                    "retention_days": 14,
-                },
+                "PG_BACKUP": backup_status(),
                 "KHQR_ADAPTER": {
                     "online": bool(settings.PAYMENT_WEBHOOK_SECRET),
                     "mode": "simulation" if settings.PAYMENT_TEST_MODE else ("signed_webhook" if settings.PAYMENT_WEBHOOK_SECRET else "not_connected"),

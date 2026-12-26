@@ -9,8 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.bil_pay_fin import Closing, Shift, Tender
 from app.models.flr_ord_kds import Order, Station, Ticket
-from app.models.iam_mnu_prc import MessageChannel, Notification, Outlet
+from app.models.iam_mnu_prc import MessageChannel, Notification, Outlet, Tenant
 from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Ingredient, Location, Lot, Movement, PickupQueue
+from app.services.backups import backup_alert
 from app.services.common import compute_trading_date
 
 
@@ -154,10 +155,19 @@ async def check_ready_orders(db: AsyncSession, now: datetime) -> int:
     )
 
 
+async def check_backups(db: AsyncSession, now: datetime) -> int:
+    """NFR-41: backups that stopped, cannot be restored or are not copied. Once a day until it is fixed."""
+    problem = backup_alert(now)
+    if not problem:
+        return 0
+    tenants = (await db.execute(select(Tenant.id))).scalars().all()
+    return sum([await _notify(db, t, None, "system", f"Backups need attention ({now.date().isoformat()})", problem, "/settings") for t in tenants])
+
+
 async def run_checks(db: AsyncSession, now: datetime | None = None, with_stock: bool = True) -> int:
     now = now or datetime.now(timezone.utc)
     created = await check_station_backlog(db, now) + await check_pending_tenders(db, now) + await check_low_stock(db, now)
-    created += await check_drawer_differences(db, now) + await check_ready_orders(db, now)
+    created += await check_drawer_differences(db, now) + await check_ready_orders(db, now) + await check_backups(db, now)
     if with_stock:
         created += await check_stock_drift(db, now)
     await db.commit()

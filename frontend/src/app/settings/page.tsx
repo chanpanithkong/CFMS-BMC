@@ -33,6 +33,9 @@ import { apiFetch, downloadFile } from "@/lib/api";
 
 type SettingsTab = "profile" | "users" | "outlets" | "rbac" | "messaging" | "system" | "audit";
 
+const when = (iso: string) =>
+  new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
 export default function SettingsWorkspacePage() {
   const { user, refreshMe, tr } = useAuth();
   const [tab, setTab] = useState<SettingsTab>("profile");
@@ -45,6 +48,7 @@ export default function SettingsWorkspacePage() {
   const [audits, setAudits] = useState<any[]>([]);
   const [attachments, setAttachments] = useState<any[]>([]);
   const [userSearch, setUserSearch] = useState("");
+  const backup = health?.integrations?.PG_BACKUP || {};
   const [banner, setBanner] = useState<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
 
   const loadSettings = useCallback(async () => {
@@ -174,10 +178,10 @@ export default function SettingsWorkspacePage() {
         />
         <StatCard
           label="Backup Status"
-          value={health?.integrations?.PG_BACKUP?.online ? tr("Protected") : tr("Ready")}
-          subvalue={`${health?.backups?.length || 0} ${tr("saved backup(s)")}`}
+          value={!health ? "–" : backup.problem ? tr("Needs attention") : tr("Protected")}
+          subvalue={backup.last_ok_at ? `${tr("Last backup")}: ${when(backup.last_ok_at)}` : tr("No backup yet")}
           icon={Database}
-          tone="success"
+          tone={health && backup.problem ? "danger" : "success"}
         />
       </div>
 
@@ -462,7 +466,7 @@ export default function SettingsWorkspacePage() {
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Section
             title="System Status & Database Backups"
-            description="Automated daily compressed database backups (14-day retention) and on-demand data export"
+            description="Automatic backups of the database, pictures and documents, and on-demand data export"
             actions={
               <Button
                 variant="outline"
@@ -479,7 +483,7 @@ export default function SettingsWorkspacePage() {
                 const friendlyNames: Record<string, string> = {
                   POSTGRES: "Primary Database",
                   MINIO: "Document & Media Storage",
-                  PG_BACKUP: "Automated Daily Backups",
+                  PG_BACKUP: "Automatic Backups",
                   KHQR_ADAPTER: "KHQR Payment Gateway",
                 };
                 const friendlyDesc =
@@ -488,7 +492,7 @@ export default function SettingsWorkspacePage() {
                     : name === "MINIO"
                     ? "Private encrypted bucket connected"
                     : name === "PG_BACKUP"
-                    ? `${info.retention_days || 14}-day rolling retention active`
+                    ? info.problem || "Every backup is checked, copied to the backup folder and test-restored daily"
                     : "Electronic payment verification active";
                 return (
                   <div key={name} className="flex items-center justify-between rounded-lg border border-border p-3">
@@ -496,12 +500,28 @@ export default function SettingsWorkspacePage() {
                       <p className="khmer-safe font-semibold text-foreground">{tr(friendlyNames[name] || name)}</p>
                       <p className="khmer-safe text-muted-foreground">{tr(friendlyDesc)}</p>
                     </div>
-                    <Badge tone={info.online ? "success" : "warning"} dot>
-                      {info.online ? "Online" : "Standby"}
+                    <Badge tone={info.problem ? "danger" : info.online ? "success" : "warning"} dot>
+                      {info.problem ? tr("Needs attention") : info.online ? "Online" : "Standby"}
                     </Badge>
                   </div>
                 );
               })}
+
+              {health ? (
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-2 rounded-lg border border-border p-3 sm:grid-cols-3">
+                  {[
+                    ["Last backup", backup.last_ok_at, ""],
+                    ["Last copy to the backup folder", backup.copy_ok_at, ""],
+                    ["Last practice restore", backup.test_ok_at, backup.test_ok_at ? `${Number(backup.test_orders).toLocaleString("en-US")} ${tr("Orders").toLowerCase()} · ${backup.test_seconds} s` : ""],
+                  ].map(([label, at, more]) => (
+                    <div key={label}>
+                      <dt className="khmer-safe text-muted-foreground">{tr(label)}</dt>
+                      <dd className="font-semibold tabular-nums text-foreground">{at ? when(at) : "–"}</dd>
+                      {more ? <dd className="khmer-safe tabular-nums text-muted-foreground">{more}</dd> : null}
+                    </div>
+                  ))}
+                </dl>
+              ) : null}
 
               {(health?.backups || []).length > 0 ? (
                 <div className="rounded-lg border border-border bg-muted/30 p-3">
@@ -509,7 +529,7 @@ export default function SettingsWorkspacePage() {
                   {health.backups.map((b: any) => (
                     <div key={b.filename} className="flex justify-between py-1 text-[11px]">
                       <span className="font-mono text-foreground">{b.filename}</span>
-                      <span className="tabular-nums text-muted-foreground">{(b.size_bytes / 1024).toFixed(1)} KB</span>
+                      <span className="tabular-nums text-muted-foreground">{(b.size_bytes / 1048576).toFixed(1)} MB</span>
                     </div>
                   ))}
                 </div>

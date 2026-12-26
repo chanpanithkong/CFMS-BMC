@@ -19,29 +19,52 @@ services:
       timeout: 5s
       retries: 15
 
+  # A backup every few minutes, a second copy in a normal folder, and a practice restore every day
   pg_backup:
     image: postgres:16-alpine
     container_name: cfms_pg_backup
     restart: unless-stopped
+    init: true
     depends_on:
       postgres:
         condition: service_healthy
-    environment:
+    environment: &backup_env
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-cfms}
       PGPASSWORD: ${POSTGRES_PASSWORD:-cfms_secret}
-      POSTGRES_USER: ${POSTGRES_USER:-cfms}
-      POSTGRES_DB: ${POSTGRES_DB:-cfms_bmc}
+      PGDATABASE: ${POSTGRES_DB:-cfms_bmc}
+      BUCKET: ${MINIO_BUCKET:-cfms-artifacts}
+      BACKUP_EVERY_MINUTES: ${BACKUP_EVERY_MINUTES:-10}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
       TZ: ${TZ:-Asia/Phnom_Penh}
+    entrypoint: ["sh", "/ops/backup.sh"]
+    command: ["run"]
     volumes:
+      - ./ops:/ops:ro
       - pg_backups:/backups
-    command: >
-      sh -c 'mkdir -p /backups &&
-      while true; do
-        TS=$$(date -u +"%Y%m%d_%H%M%S");
-        pg_dump -h postgres -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -Fc | gzip > "/backups/prod_$${TS}.dump.gz";
-        find /backups -name "*.dump.gz" -mtime +"$${BACKUP_RETENTION_DAYS}" -delete;
-        sleep 86400;
-      done'
+      - ${BACKUP_FOLDER:-./backups}:/copy
+      - minio_data:/data/minio:ro
+      - backend_storage:/data/storage:ro
+    healthcheck:
+      test: ["CMD", "sh", "/ops/backup.sh", "health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+
+  # Started only by ops/restore.ps1
+  restore:
+    image: postgres:16-alpine
+    profiles: ["restore"]
+    environment: *backup_env
+    entrypoint: ["sh", "/ops/backup.sh"]
+    command: ["list"]
+    volumes:
+      - ./ops:/ops:ro
+      - pg_backups:/backups
+      - ${BACKUP_FOLDER:-./backups}:/copy
+      - minio_data:/data/minio
+      - backend_storage:/data/storage
 
   minio:
     image: bitnamilegacy/minio:latest

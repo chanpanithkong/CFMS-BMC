@@ -31,8 +31,8 @@ from app.core.exceptions import AppError
 from app.models.iam_mnu_prc import MessageChannel, MessageDelivery, Notification, Outlet
 
 KINDS = ("telegram", "webhook", "sms", "email")
-CATEGORIES = ("inventory", "payment", "kitchen", "cash", "pickup")
-DEFAULT_CATEGORIES = ["inventory", "payment", "cash"]
+CATEGORIES = ("inventory", "payment", "kitchen", "cash", "pickup", "system")
+DEFAULT_CATEGORIES = ["inventory", "payment", "cash", "system"]
 RETRY_MINUTES = (1, 5, 15, 60)
 TIMEOUT = 15.0
 MAX_RECIPIENTS = 20
