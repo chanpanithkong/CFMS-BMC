@@ -12,6 +12,7 @@ from app.core.database import AsyncSessionLocal, Base, engine
 from app.core.exceptions import register_exception_handlers
 import app.models  # noqa: F401
 from app.services.housekeeping import run_checks
+from app.services.messaging import run_messaging
 from app.services.seed import seed_initial_data
 
 logger = logging.getLogger("cfms")
@@ -34,6 +35,19 @@ async def _housekeeping_worker(stop_event: asyncio.Event) -> None:
             pass
 
 
+async def _messaging_worker(stop_event: asyncio.Event) -> None:
+    """Sends new alerts to Telegram, webhook, SMS and email, apart from housekeeping so a slow provider delays nothing else."""
+    while not stop_event.is_set():
+        try:
+            await run_messaging(AsyncSessionLocal)
+        except Exception:
+            logger.exception("Sending messages failed; it runs again shortly.")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=10.0)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
@@ -44,12 +58,13 @@ async def lifespan(app: FastAPI):
             await seed_initial_data(session)
 
     stop_event = asyncio.Event()
-    worker_task = asyncio.create_task(_housekeeping_worker(stop_event))
+    workers = [asyncio.create_task(_housekeeping_worker(stop_event)), asyncio.create_task(_messaging_worker(stop_event))]
     try:
         yield
     finally:
         stop_event.set()
-        worker_task.cancel()
+        for worker in workers:
+            worker.cancel()
 
 
 app = FastAPI(

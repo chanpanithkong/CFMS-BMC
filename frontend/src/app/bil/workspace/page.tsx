@@ -156,7 +156,7 @@ export default function SplitAndSettleWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : "border-danger/25 bg-danger-soft text-danger"
@@ -223,7 +223,7 @@ export default function SplitAndSettleWorkspacePage() {
             </p>
           ) : (
             <div className="space-y-4">
-              <div className="space-y-1.5 rounded-xl border border-border bg-muted/30 p-3.5 text-sm">
+              <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
                 <div className="flex justify-between">
                   <span className="khmer-safe text-muted-foreground">{tr("Subtotal")}</span>
                   <span className="tabular-nums">{formatUSD(selectedCheck.subtotal)}</span>
@@ -243,7 +243,7 @@ export default function SplitAndSettleWorkspacePage() {
               </div>
 
               {selectedCheck.status === "open" && Number(selectedCheck.paid_total) === 0 ? (
-                <div className="rounded-xl border border-border p-3.5 space-y-3">
+                <div className="rounded-lg border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">{tr("Split Bill")}</p>
                   <div className="flex flex-wrap items-center gap-2">
                     <div className="min-w-[11rem] flex-1">
@@ -339,7 +339,7 @@ export default function SplitAndSettleWorkspacePage() {
                     <div
                       key={ch.id}
                       onClick={() => inspectCheck(ch.id)}
-                      className="flex cursor-pointer items-center justify-between rounded-xl border border-border p-2.5 text-xs hover:bg-muted"
+                      className="flex cursor-pointer items-center justify-between rounded-lg border border-border p-2.5 text-xs hover:bg-muted"
                     >
                       <span className="font-mono font-semibold">{ch.doc_no}</span>
                       <span className="tabular-nums font-bold">{formatUSD(ch.total)}</span>

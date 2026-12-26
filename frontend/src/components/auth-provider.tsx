@@ -3,10 +3,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { apiFetch, clearStoredTokens, getStoredTokens, setStoredTokens } from "@/lib/api";
-import { Locale, translate, tStatus } from "@/lib/i18n";
+import { LANGUAGES, Locale, translate, tStatus } from "@/lib/i18n";
 
 export type ThemeMode = "light" | "dark";
-export type AccentColor = "indigo" | "emerald" | "amber" | "rose" | "cyan";
+export const ACCENTS = {
+  emerald: "oklch(0.46 0.1 168)",
+  blue: "oklch(0.5 0.16 255)",
+  violet: "oklch(0.5 0.18 295)",
+  amber: "oklch(0.55 0.13 60)",
+  rose: "oklch(0.52 0.17 12)",
+  slate: "oklch(0.42 0.04 255)",
+} as const;
+export type AccentColor = keyof typeof ACCENTS;
 export type FontScale = "sm" | "md" | "lg" | "xl";
 
 export interface OutletRecord {
@@ -75,19 +83,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const [locale, setLocaleState] = useState<Locale>("en");
   const [theme, setThemeState] = useState<ThemeMode>("light");
-  const [accent, setAccentState] = useState<AccentColor>("indigo");
+  const [accent, setAccentState] = useState<AccentColor>("emerald");
   const [fontScale, setFontScaleState] = useState<FontScale>("md");
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const savedLoc = window.localStorage.getItem("cfms_locale") as Locale | null;
-    if (savedLoc === "en" || savedLoc === "km") setLocaleState(savedLoc);
+    if (savedLoc && LANGUAGES.some((l) => l.code === savedLoc)) setLocaleState(savedLoc);
 
     const savedTheme = window.localStorage.getItem("cfms_theme") as ThemeMode | null;
     if (savedTheme === "dark" || savedTheme === "light") setThemeState(savedTheme);
 
     const savedAccent = window.localStorage.getItem("cfms_accent") as AccentColor | null;
-    if (savedAccent) setAccentState(savedAccent);
+    if (savedAccent && savedAccent in ACCENTS) setAccentState(savedAccent);
 
     const savedScale = window.localStorage.getItem("cfms_scale") as FontScale | null;
     if (savedScale) setFontScaleState(savedScale);

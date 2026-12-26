@@ -26,6 +26,8 @@ from app.models.iam_mnu_prc import (
     DocumentSequence,
     Grant,
     MenuItem,
+    MessageChannel,
+    MessageDelivery,
     Notification,
     Outlet,
     RolePermission,
@@ -36,6 +38,7 @@ from app.models.iam_mnu_prc import (
 from app.models.rec_inv_pur_cnt_crm_dlv_rpt import AuditEvent, Customer, Ingredient, Lot
 from app.schemas.common import ok, serialize_model
 from app.services.common import record_audit_event
+from app.services import messaging
 from app.services.storage_service import check_minio_health
 
 router = APIRouter(tags=["M01 IAM, Settings & System"])
@@ -831,6 +834,72 @@ async def mark_notification_read(
         n.is_read = True
         await db.commit()
     return ok({"read": True})
+
+
+# ─── Message channels: Telegram, webhook, SMS, email (INT-05) ──────────────
+
+async def _message_channel(db: AsyncSession, ctx: CurrentUserContext, kind: str) -> MessageChannel | None:
+    if kind not in messaging.KINDS:
+        raise AppError(404, "NOT_FOUND", "Unknown message channel.")
+    return (
+        await db.execute(select(MessageChannel).where(MessageChannel.tenant_id == ctx.tenant_id, MessageChannel.kind == kind).with_for_update())
+    ).scalar_one_or_none()
+
+
+@router.get("/settings/message-channels")
+async def list_message_channels(ctx: CurrentUserContext = Depends(require_permission("IAM", "update")), db: AsyncSession = Depends(get_db)):
+    saved = {c.kind: c for c in (await db.execute(select(MessageChannel).where(MessageChannel.tenant_id == ctx.tenant_id))).scalars()}
+    return ok(
+        {
+            "sending_allowed": settings.MESSAGING_ENABLED,
+            "categories": list(messaging.CATEGORIES),
+            "channels": [messaging.describe(kind, saved.get(kind)) for kind in messaging.KINDS],
+        }
+    )
+
+
+@router.put("/settings/message-channels/{kind}")
+async def save_message_channel(
+    kind: str,
+    payload: dict[str, Any] = Body(...),
+    ctx: CurrentUserContext = Depends(require_permission("IAM", "update")),
+    db: AsyncSession = Depends(get_db),
+):
+    channel = await _message_channel(db, ctx, kind)
+    before = messaging.describe(kind, channel)
+    if channel is None:
+        channel = MessageChannel(tenant_id=ctx.tenant_id, created_by=ctx.user.id, kind=kind, enabled=False, config={}, categories=[])
+        db.add(channel)
+    messaging.apply_settings(channel, payload, datetime.now(timezone.utc))
+    channel.updated_by = ctx.user.id
+    after = messaging.describe(kind, channel)
+    await record_audit_event(
+        db, ctx.tenant_id, ctx.user.login_name, "MESSAGE_CHANNEL_UPDATED", kind, {"before": before, "after": after, "key_replaced": bool(payload.get("secret"))}
+    )
+    await db.commit()
+    return ok(after)
+
+
+@router.post("/settings/message-channels/{kind}/test")
+async def test_message_channel(kind: str, ctx: CurrentUserContext = Depends(require_permission("IAM", "update")), db: AsyncSession = Depends(get_db)):
+    """Sends a short message with the saved settings to every recipient and reports each outcome."""
+    channel = await _message_channel(db, ctx, kind)
+    if channel is None:
+        raise AppError(409, "CHANNEL_NOT_SET_UP", "Save the settings of this channel first.")
+    await record_audit_event(db, ctx.tenant_id, ctx.user.login_name, "MESSAGE_CHANNEL_TESTED", kind, {"recipients": len(messaging.recipients(channel))})
+    results = await messaging.send_test(db, channel, ctx.user.id)
+    return ok([{"recipient": m.recipient, "status": m.status, "error": m.error} for m in results])
+
+
+@router.get("/settings/message-deliveries")
+async def list_message_deliveries(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=200),
+    ctx: CurrentUserContext = Depends(require_permission("IAM", "update")),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(MessageDelivery).where(MessageDelivery.tenant_id == ctx.tenant_id).order_by(MessageDelivery.created_at.desc())
+    return await paginate_query(db, stmt, page, page_size)
 
 
 @router.get("/system/health")

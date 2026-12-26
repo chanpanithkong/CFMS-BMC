@@ -4,7 +4,25 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, Download, FileBarChart2, FileSpreadsheet, Play } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { Badge, Button, FieldLabel, Input, PageHeader, Section, StatCard, TableEmpty, Th } from "@/components/ui";
+import { CHANNEL_NAMES } from "@/lib/i18n";
 import { apiFetch, downloadFile, formatUSD } from "@/lib/api";
+
+/** Report columns that hold money; the rest are counts, quantities or percentages. */
+const MONEY = /sales|total|refund|service|tax|gross|^net$|proceeds|fees|revenue|cost|contribution|margin$|applied|captured|expected|counted|variance|float|discount|amount|value/;
+const COUNTS = /units|items|points|remakes|movements/;
+
+function isNumberColumn(rows: any[] | undefined, col: string): boolean {
+  const first = rows?.find((r) => r[col] !== null && r[col] !== undefined);
+  return typeof first?.[col] === "number";
+}
+
+function formatFigure(col: string, value: number, currency?: string): string {
+  if (currency && MONEY.test(col) && !COUNTS.test(col)) {
+    const digits = currency === "KHR" ? 0 : 2;
+    return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+  return `${value.toLocaleString("en-US", { maximumFractionDigits: 4 })}${col.endsWith("_pct") ? "%" : ""}`;
+}
 
 export default function ReportsAndJournalWorkspacePage() {
   const { user, activeOutlet, canViewCost, tr } = useAuth();
@@ -121,7 +139,7 @@ export default function ReportsAndJournalWorkspacePage() {
           </Badge>
         }
         action={
-          <div className="inline-flex rounded-xl border border-border bg-card p-1">
+          <div className="inline-flex rounded-lg border border-border bg-card p-1">
             <button
               type="button"
               onClick={() => setMode("explorer")}
@@ -145,7 +163,7 @@ export default function ReportsAndJournalWorkspacePage() {
       />
 
       {error ? (
-        <div className="khmer-safe rounded-2xl border border-danger/25 bg-danger-soft px-4 py-3 text-sm font-medium text-danger">{tr(error)}</div>
+        <div className="khmer-safe rounded-xl border border-danger/25 bg-danger-soft px-4 py-3 text-sm font-medium text-danger">{tr(error)}</div>
       ) : null}
 
       {mode === "explorer" ? (
@@ -186,7 +204,7 @@ export default function ReportsAndJournalWorkspacePage() {
                           setSelectedCode(r.code);
                           runSelectedReport(r.code);
                         }}
-                        className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition-colors ${
+                        className={`flex w-full items-center justify-between rounded-lg border p-3 text-left transition-colors ${
                           active
                             ? "border-primary bg-accent text-primary"
                             : "border-border bg-card text-foreground hover:bg-muted"
@@ -251,19 +269,21 @@ export default function ReportsAndJournalWorkspacePage() {
                 </div>
               </div>
 
-              <div className="overflow-x-auto rounded-xl border border-border">
+              <div className="overflow-x-auto rounded-lg border border-border">
                 <table className="w-full text-left text-sm">
                   <thead>
                     <tr>
                       {(reportResult?.columns || ["Status"]).map((col: string) => (
-                        <Th key={col}>{col.replace(/_/g, " ")}</Th>
+                        <Th key={col} align={isNumberColumn(reportResult?.rows, col) ? "right" : "left"}>
+                          {col.replace(/_/g, " ")}
+                        </Th>
                       ))}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
                     {!reportResult?.rows || reportResult.rows.length === 0 ? (
                       <TableEmpty
-                        message="No records in selected date window"
+                        message={reportResult ? "No records in selected date window" : "Loading..."}
                         colSpan={Math.max(1, reportResult?.columns?.length || 1)}
                       />
                     ) : (
@@ -276,16 +296,17 @@ export default function ReportsAndJournalWorkspacePage() {
                               <td
                                 key={col}
                                 className={`px-4 py-2.5 text-xs ${
-                                  isNum ? "tabular-nums font-semibold text-foreground" : "khmer-safe text-foreground"
+                                  isNum ? "tabular-nums text-right font-medium text-foreground" : "khmer-safe text-foreground"
+                                } ${/^\d{4}-\d{2}-\d{2}/.test(String(val)) ? "whitespace-nowrap" : ""
                                 }`}
                               >
                                 {typeof val === "boolean"
-                                  ? val
-                                    ? "Yes"
-                                    : "No"
+                                  ? tr(val ? "Yes" : "No")
                                   : typeof val === "object" && val !== null
                                   ? JSON.stringify(val)
-                                  : String(val ?? "—")}
+                                  : isNum
+                                  ? formatFigure(col, val, row.currency)
+                                  : tr(CHANNEL_NAMES[val] || String(val ?? "—"))}
                               </td>
                             );
                           })}
@@ -352,7 +373,7 @@ export default function ReportsAndJournalWorkspacePage() {
                   ) : (
                     journals.map((j) => (
                       <tr key={j.id} className="hover:bg-muted/40">
-                        <td className="tabular-nums px-4 py-2.5 text-xs">{j.posting_date}</td>
+                        <td className="tabular-nums whitespace-nowrap px-4 py-2.5 text-xs">{j.posting_date}</td>
                         <td className="px-4 py-2.5 font-mono text-xs font-semibold text-primary">{j.event_ref}</td>
                         <td className="khmer-safe px-4 py-2.5 text-xs font-semibold">
                           {j.account_code} · {j.account_name}

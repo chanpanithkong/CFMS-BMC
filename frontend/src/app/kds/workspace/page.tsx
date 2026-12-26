@@ -136,7 +136,7 @@ export default function KdsExpediterWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : banner.tone === "danger"
@@ -189,7 +189,7 @@ export default function KdsExpediterWorkspacePage() {
           {visibleTickets.map((tkt) => (
             <div
               key={tkt.id}
-              className="flex flex-col justify-between overflow-hidden rounded-2xl border border-border bg-card shadow-sm"
+              className="flex flex-col justify-between overflow-hidden rounded-xl border border-border bg-card shadow-sm"
             >
               <div>
                 <div className="flex items-center justify-between border-b border-border bg-muted/40 px-4 py-3">
@@ -251,7 +251,7 @@ export default function KdsExpediterWorkspacePage() {
                             {["preparing", "ready"].includes(ti.state_code) ? (
                               <button
                                 type="button"
-                                title="Request Remake"
+                                aria-label={tr("Request Remake")}
                                 onClick={() => setRemakeItem(ti)}
                                 className="rounded-lg border border-border p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                               >

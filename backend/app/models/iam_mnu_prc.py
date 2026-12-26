@@ -131,6 +131,40 @@ class Notification(Base, MasterMixin):
     is_read: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
+class MessageChannel(Base, MasterMixin):
+    """One way to send staff alerts out of the system: telegram, webhook, sms or email."""
+
+    __tablename__ = "message_channels"
+    __table_args__ = (UniqueConstraint("tenant_id", "kind", name="uq_message_channel_kind"),)
+
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Only alerts raised after this moment are sent, so switching a channel on never sends old ones.
+    active_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    categories: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+
+
+class MessageDelivery(Base, MasterMixin):
+    """INT-05: the outcome of every message, one row per alert, channel and recipient."""
+
+    __tablename__ = "message_deliveries"
+    __table_args__ = (UniqueConstraint("notification_id", "kind", "recipient", name="uq_message_delivery_once"),)
+
+    notification_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), ForeignKey("notifications.id"), nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    recipient: Mapped[str] = mapped_column(String(300), nullable=False)
+    category: Mapped[str] = mapped_column(String(48), nullable=False)
+    subject: Mapped[str] = mapped_column(String(300), nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)  # queued | sending | sent | failed
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(300), nullable=True)
+
+
 # ─── M01 Outlet Administration (outlets, terminals, users, grants) ─────────
 
 class Outlet(Base, MasterMixin):

@@ -72,7 +72,7 @@ export default function QuickSaleWorkspacePage() {
       const [catRes, tblRes, custRes] = await Promise.all([
         apiFetch(`/menu/catalog?channel=${channel}`),
         apiFetch("/dining-tables").catch(() => ({ items: [] })),
-        can("CRM") ? apiFetch("/customers").catch(() => ({ items: [] })) : { items: [] },
+        can("CRM") ? apiFetch("/customers?page_size=200").catch(() => ({ items: [] })) : { items: [] },
       ]);
       setCatalog(catRes?.data || []);
       setTables(tblRes?.items || []);
@@ -80,7 +80,7 @@ export default function QuickSaleWorkspacePage() {
     } catch (err: any) {
       setBanner({ tone: "danger", text: err?.message || "Failed to load menu catalog" });
     }
-  }, [channel]);
+  }, [channel, can]);
 
   useEffect(() => {
     if (user) loadCatalog();
@@ -351,7 +351,7 @@ export default function QuickSaleWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : banner.tone === "danger"
@@ -456,7 +456,7 @@ export default function QuickSaleWorkspacePage() {
                   type="button"
                   disabled={allSoldOut}
                   onClick={() => openItemConfigurator(item)}
-                  className="group flex min-h-[124px] flex-col justify-between rounded-2xl border border-border bg-card p-4 text-left shadow-xs transition-all hover:border-primary hover:shadow-md disabled:opacity-45"
+                  className="group flex min-h-[124px] flex-col justify-between rounded-xl border border-border bg-card p-4 text-left shadow-xs transition-all hover:border-primary hover:shadow-md disabled:opacity-45"
                 >
                   <div>
                     <div className="flex items-center justify-between gap-2">
@@ -505,11 +505,11 @@ export default function QuickSaleWorkspacePage() {
           >
             <div className="space-y-4">
               {orderLines.length === 0 ? (
-                <div className="khmer-safe rounded-xl border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
+                <div className="khmer-safe rounded-lg border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
                   {tr("Basket is empty — tap any menu item or scan a barcode")}
                 </div>
               ) : (
-                <div className="divide-y divide-border rounded-xl border border-border">
+                <div className="divide-y divide-border rounded-lg border border-border">
                   {orderLines.map((line) => {
                     const catItem = catalog.find((i) =>
                       (i.variants || []).some((v: any) => v.id === line.variant_id)
@@ -553,6 +553,7 @@ export default function QuickSaleWorkspacePage() {
                             <button
                               type="button"
                               onClick={() => handleVoidLine(line.id)}
+                              aria-label={tr("Remove this item")}
                               className="rounded-lg p-1 text-muted-foreground hover:bg-danger-soft hover:text-danger"
                             >
                               <Trash2 className="h-4 w-4" />
@@ -566,7 +567,7 @@ export default function QuickSaleWorkspacePage() {
               )}
 
               {/* Totals Summary */}
-              <div className="space-y-1.5 rounded-xl border border-border bg-muted/30 p-3.5 text-sm">
+              <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
                 <div className="flex justify-between text-muted-foreground">
                   <span className="khmer-safe">{tr("Menu Subtotal")}</span>
                   <span className="tabular-nums">{formatUSD(activeCheck?.subtotal || 0)}</span>
@@ -630,7 +631,7 @@ export default function QuickSaleWorkspacePage() {
               </div>
 
               {receipt ? (
-                <div className="flex items-center justify-between rounded-xl border border-success/25 bg-success-soft p-3 text-xs text-success">
+                <div className="flex items-center justify-between rounded-lg border border-success/25 bg-success-soft p-3 text-xs text-success">
                   <div className="flex items-center gap-2 font-semibold">
                     <CheckCircle2 className="h-4 w-4" />
                     <span>{receipt.receipt_no}</span>
@@ -668,7 +669,7 @@ export default function QuickSaleWorkspacePage() {
                     type="button"
                     disabled={!v.available}
                     onClick={() => setSelectedVariantId(v.id)}
-                    className={`flex items-center justify-between rounded-xl border p-3 text-left text-xs transition-colors ${
+                    className={`flex items-center justify-between rounded-lg border p-3 text-left text-xs transition-colors ${
                       selectedVariantId === v.id
                         ? "border-primary bg-accent font-bold text-primary"
                         : "border-border bg-card text-foreground hover:bg-muted"
@@ -697,7 +698,7 @@ export default function QuickSaleWorkspacePage() {
                         key={opt.id}
                         type="button"
                         onClick={() => toggleModifierOption(grp, opt.id)}
-                        className={`flex items-center justify-between rounded-xl border px-3 py-2 text-left text-xs transition-colors ${
+                        className={`flex items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors ${
                           active
                             ? "border-primary bg-accent font-semibold text-primary"
                             : "border-border bg-card text-foreground hover:bg-muted"
@@ -766,7 +767,7 @@ export default function QuickSaleWorkspacePage() {
         subtitle="Accept cash (USD or KHR) or KHQR electronic payment toward the remaining balance"
       >
         <form onSubmit={handlePostTender} className="space-y-4">
-          <div className="rounded-xl border border-border bg-muted/40 p-3 text-sm">
+          <div className="rounded-lg border border-border bg-muted/40 p-3 text-sm">
             <div className="flex justify-between font-bold text-foreground">
               <span className="khmer-safe">{tr("Remaining Balance Due")}</span>
               <span className="tabular-nums">{formatDualCurrency(activeCheck?.balance_due || 0, fxRate)}</span>

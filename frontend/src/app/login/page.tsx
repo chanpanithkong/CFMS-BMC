@@ -2,8 +2,9 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Coffee, KeyRound, ShieldCheck } from "lucide-react";
+import { ChefHat, Coffee, KeyRound, Package, ReceiptText, ShieldCheck } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
+import { LanguageMenu } from "@/components/language-menu";
 import { Badge, Button, FieldLabel, Input } from "@/components/ui";
 import { apiFetch } from "@/lib/api";
 
@@ -18,9 +19,16 @@ const DEMO_ROLES = [
   { label: "Auditor", login: "auditor" },
 ];
 
+const FEATURES = [
+  { icon: Coffee, title: "Fast counter and table service", text: "Take orders, split bills and accept US dollars or riel." },
+  { icon: ChefHat, title: "Kitchen and bar in step", text: "Every ticket reaches the right station with its allergens and notes." },
+  { icon: Package, title: "Stock that follows the recipe", text: "Each sale uses the oldest good stock first and warns before it runs out." },
+  { icon: ReceiptText, title: "Books that balance", text: "Sales, refunds, waste and shift closings post to the ledger." },
+];
+
 export default function LoginPage() {
   const router = useRouter();
-  const { applySessionBundle, locale, setLocale, tr } = useAuth();
+  const { applySessionBundle, tr } = useAuth();
 
   const [loginName, setLoginName] = useState("admin");
   const [password, setPassword] = useState("Admin@2026!");
@@ -63,41 +71,51 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-4">
-      <div className="w-full max-w-md overflow-hidden rounded-3xl border border-border bg-card shadow-xl">
-        <div className="border-b border-border bg-muted/30 px-6 py-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow">
-                <Coffee className="h-6 w-6" />
-              </div>
-              <div>
-                <h1 className="khmer-safe text-lg font-bold text-foreground">{tr("ICT BMC Café & F&B POS")}</h1>
-                <p className="khmer-safe text-xs text-muted-foreground">{tr("Multi-Outlet Café & Restaurant Operations")}</p>
-              </div>
-            </div>
-            <div className="inline-flex rounded-full border border-border bg-card p-0.5 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setLocale("en")}
-                className={`rounded-full px-2.5 py-1 ${locale === "en" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                onClick={() => setLocale("km")}
-                className={`khmer-safe rounded-full px-2.5 py-1 ${locale === "km" ? "bg-primary text-primary-foreground" : "text-muted-foreground"}`}
-              >
-                ខ្មែរ
-              </button>
-            </div>
+    <div className="grid min-h-screen bg-background lg:grid-cols-[1.1fr_1fr]">
+      <aside className="relative hidden flex-col overflow-hidden bg-[linear-gradient(150deg,oklch(0.3_0.06_175),oklch(0.22_0.045_195))] p-12 text-white lg:flex">
+        <div aria-hidden className="absolute -left-24 -top-24 size-96 rounded-full bg-[oklch(0.6_0.12_165)] opacity-25 blur-3xl" />
+        <div aria-hidden className="absolute -right-20 bottom-0 size-80 rounded-full bg-[oklch(0.75_0.13_80)] opacity-20 blur-3xl" />
+        <div aria-hidden className="absolute inset-0 bg-[radial-gradient(circle_at_1px_1px,rgb(255_255_255/0.06)_1px,transparent_0)] [background-size:22px_22px]" />
+        <div className="relative flex items-center gap-3">
+          <span className="relative grid size-10 place-items-center rounded-xl bg-white/15 ring-1 ring-white/20">
+            <Coffee className="size-5" />
+            <span aria-hidden className="absolute -bottom-0.5 -right-0.5 size-3 rounded-full border-2 border-[oklch(0.28_0.055_180)] bg-[oklch(0.78_0.13_80)]" />
+          </span>
+          <div>
+            <p className="khmer-safe font-semibold tracking-tight">{tr("ICT BMC Café & F&B POS")}</p>
+            <p className="khmer-safe text-xs text-white/70">{tr("Multi-Outlet Café & Restaurant Operations")}</p>
           </div>
         </div>
+        <div className="relative my-auto max-w-lg pt-12">
+          <h2 className="text-3xl font-semibold leading-tight tracking-tight">{tr("Run the counter, the kitchen and the books from one place.")}</h2>
+          <ul className="mt-8 grid gap-5">
+            {FEATURES.map((f) => (
+              <li key={f.title} className="flex gap-3">
+                <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-white/10 ring-1 ring-white/15">
+                  <f.icon className="size-4" />
+                </span>
+                <span>
+                  <span className="khmer-safe block text-sm font-medium">{tr(f.title)}</span>
+                  <span className="khmer-safe block text-sm text-white/70">{tr(f.text)}</span>
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </aside>
 
-        <form onSubmit={handleLogin} className="space-y-4 p-6">
+      <main className="flex items-center justify-center p-6 sm:p-12">
+        <div className="w-full max-w-sm">
+          <div className="mb-6 flex justify-end">
+            <LanguageMenu />
+          </div>
+          <p className="khmer-safe mb-8 text-lg font-semibold text-primary lg:hidden">{tr("ICT BMC Café & F&B POS")}</p>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{tr("Welcome back")}</h1>
+          <p className="khmer-safe mb-7 mt-1 text-sm text-muted-foreground">{tr("Sign in with your staff account to continue.")}</p>
+
+        <form onSubmit={handleLogin} className="space-y-4">
           {error ? (
-            <div className="khmer-safe rounded-xl border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs font-medium text-danger">
+            <div className="khmer-safe rounded-lg border border-danger/25 bg-danger-soft px-3.5 py-2.5 text-xs font-medium text-danger">
               {error}
             </div>
           ) : null}
@@ -175,7 +193,8 @@ export default function LoginPage() {
             </div>
           ) : null}
         </form>
-      </div>
+        </div>
+      </main>
     </div>
   );
 }

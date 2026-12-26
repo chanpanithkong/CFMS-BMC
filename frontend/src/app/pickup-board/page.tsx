@@ -71,7 +71,7 @@ export default function PublicPickupBoardPage() {
               {board.preparing.map((item) => (
                 <div
                   key={item.public_code}
-                  className="rounded-2xl border border-warning/30 bg-warning-soft p-5 text-center"
+                  className="rounded-xl border border-warning/30 bg-warning-soft p-5 text-center"
                 >
                   <p className="font-mono text-3xl font-extrabold tracking-tight text-warning">{item.public_code}</p>
                   <p className="khmer-safe mt-1 text-xs font-semibold text-warning">{tr("Preparing")}</p>
@@ -95,7 +95,7 @@ export default function PublicPickupBoardPage() {
               {board.ready.map((item) => (
                 <div
                   key={item.public_code}
-                  className="rounded-2xl border border-success/25 bg-success-soft p-5 text-center shadow-sm"
+                  className="rounded-xl border border-success/25 bg-success-soft p-5 text-center shadow-sm"
                 >
                   <p className="font-mono text-3xl font-extrabold tracking-tight text-success">{item.public_code}</p>
                   <p className="khmer-safe mt-1 text-xs font-bold text-success">{item.counter}</p>

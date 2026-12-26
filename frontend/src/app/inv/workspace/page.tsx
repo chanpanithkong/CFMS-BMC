@@ -48,7 +48,7 @@ export default function ReplenishmentWorkspacePage() {
     setIngredients(ingRes?.items || []);
     setSuppliers(supRes?.items || []);
     setPos(poRes?.items || []);
-  }, [lowOnly]);
+  }, [lowOnly, can]);
 
   useEffect(() => {
     if (user) loadData();
@@ -166,7 +166,7 @@ export default function ReplenishmentWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : banner.tone === "danger"
@@ -178,8 +178,8 @@ export default function ReplenishmentWorkspacePage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        <Section title="Outlet Ingredient Balances" flush className="xl:col-span-7">
+      <div className="grid grid-cols-1 gap-6 2xl:grid-cols-12">
+        <Section title="Outlet Ingredient Balances" flush className="2xl:col-span-7">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
@@ -226,7 +226,7 @@ export default function ReplenishmentWorkspacePage() {
           </div>
         </Section>
 
-        <Section title="Purchase Orders & Receiving" flush className="xl:col-span-5">
+        <Section title="Purchase Orders & Receiving" flush className="2xl:col-span-5">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>

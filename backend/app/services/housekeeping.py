@@ -3,22 +3,23 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models.bil_pay_fin import Tender
-from app.models.flr_ord_kds import Station, Ticket
-from app.models.iam_mnu_prc import Notification
-from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Ingredient, Location, Lot, Movement
+from app.models.bil_pay_fin import Closing, Shift, Tender
+from app.models.flr_ord_kds import Order, Station, Ticket
+from app.models.iam_mnu_prc import MessageChannel, Notification, Outlet
+from app.models.rec_inv_pur_cnt_crm_dlv_rpt import Ingredient, Location, Lot, Movement, PickupQueue
+from app.services.common import compute_trading_date
 
 
-async def _notify(db: AsyncSession, tenant_id: uuid.UUID, outlet_id: uuid.UUID | None, category: str, title: str, message: str, href: str) -> int:
+async def _notify(db: AsyncSession, tenant_id: uuid.UUID, outlet_id: uuid.UUID | None, category: str, title: str, message: str, href: str, severity: str = "danger") -> int:
     """One notification per subject, however often the check runs."""
     known = select(Notification.id).where(Notification.tenant_id == tenant_id, Notification.category == category, Notification.title == title)
     if (await db.execute(known.limit(1))).first():
         return 0
-    db.add(Notification(tenant_id=tenant_id, outlet_id=outlet_id, severity="danger", category=category, title=title, message=message, href=href))
+    db.add(Notification(tenant_id=tenant_id, outlet_id=outlet_id, severity=severity, category=category, title=title, message=message, href=href))
     await db.flush()
     return 1
 
@@ -85,9 +86,78 @@ async def check_stock_drift(db: AsyncSession, now: datetime) -> int:
     return found
 
 
+async def check_low_stock(db: AsyncSession, now: datetime) -> int:
+    """FR-082: once a day per ingredient, for everything the outlet keeps in stock."""
+    found = 0
+    for outlet in (await db.execute(select(Outlet))).scalars().all():
+        today = compute_trading_date(now, outlet.zone, outlet.trading_cutoff)
+        usable = case(((Lot.state_code == "eligible") & (Lot.expiry.is_(None) | (Lot.expiry >= today)), Lot.current_qty), else_=0)
+        rows = (
+            await db.execute(
+                select(Ingredient.name, Ingredient.base_unit, Ingredient.reorder_level, func.sum(usable))
+                .join(Lot, Lot.ingredient_id == Ingredient.id)
+                .join(Location, Location.id == Lot.location_id)
+                .where(Location.outlet_id == outlet.id, Location.location_type.in_(["store", "prep"]), Ingredient.active.is_(True))
+                .group_by(Ingredient.id, Ingredient.name, Ingredient.base_unit, Ingredient.reorder_level)
+            )
+        ).all()
+        for name, unit, level, have in rows:
+            left, minimum = Decimal(str(have or 0)), Decimal(str(level))
+            if left <= minimum:
+                found += await _notify(
+                    db, outlet.tenant_id, outlet.id, "inventory", f"Low stock: {name} ({outlet.code}, {today.isoformat()})",
+                    f"{left:,.0f} {unit} left, the minimum is {minimum:,.0f} {unit}.", "/inv/workspace", "warning",
+                )
+    return found
+
+
+async def check_drawer_differences(db: AsyncSession, now: datetime) -> int:
+    """FR-126: a counted drawer that differs from the expected cash and waits for a review."""
+    rows = (
+        await db.execute(
+            select(Closing, Shift.doc_no, Shift.currency)
+            .join(Shift, Shift.id == Closing.shift_id)
+            .where(Closing.difference != 0, Closing.reviewed_by.is_(None), Closing.updated_at >= now - timedelta(days=1))
+        )
+    ).all()
+    return sum(
+        [
+            await _notify(
+                db, c.tenant_id, c.outlet_id, "cash", f"Drawer difference in shift {shift_no}",
+                f"Counted {c.counted:,.2f} {currency}, expected {c.expected:,.2f} {currency}. A supervisor must review it.", "/fin/closings",
+            )
+            for c, shift_no, currency in rows
+        ]
+    )
+
+
+async def check_ready_orders(db: AsyncSession, now: datetime) -> int:
+    """Orders waiting at the counter. Only when a message channel asks for them: on screen the pickup board shows them already."""
+    channels = (await db.execute(select(MessageChannel).where(MessageChannel.enabled.is_(True)))).scalars().all()
+    wanted = {c.tenant_id for c in channels if "pickup" in (c.categories or [])}
+    if not wanted:
+        return 0
+    rows = (
+        await db.execute(
+            select(PickupQueue, Order.doc_no)
+            .join(Order, Order.id == PickupQueue.order_id)
+            .where(PickupQueue.tenant_id.in_(wanted), PickupQueue.state == "ready", PickupQueue.ready_at >= now - timedelta(minutes=30))
+        )
+    ).all()
+    return sum(
+        [
+            await _notify(
+                db, q.tenant_id, q.outlet_id, "pickup", f"Order {q.public_code} is ready ({doc_no})", f"Hand it over at {q.counter_label}.", "/kds/workspace", "info",
+            )
+            for q, doc_no in rows
+        ]
+    )
+
+
 async def run_checks(db: AsyncSession, now: datetime | None = None, with_stock: bool = True) -> int:
     now = now or datetime.now(timezone.utc)
-    created = await check_station_backlog(db, now) + await check_pending_tenders(db, now)
+    created = await check_station_backlog(db, now) + await check_pending_tenders(db, now) + await check_low_stock(db, now)
+    created += await check_drawer_differences(db, now) + await check_ready_orders(db, now)
     if with_stock:
         created += await check_stock_drift(db, now)
     await db.commit()

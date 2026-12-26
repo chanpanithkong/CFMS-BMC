@@ -139,7 +139,7 @@ export function RbacMatrixPanel() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-xl border border-border bg-card p-1">
+        <div className="inline-flex rounded-lg border border-border bg-card p-1">
           <button
             type="button"
             onClick={() => setView("matrix")}
@@ -182,7 +182,7 @@ export function RbacMatrixPanel() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-xl border px-4 py-2.5 text-xs font-medium ${
+          className={`khmer-safe rounded-lg border px-4 py-2.5 text-xs font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : "border-danger/25 bg-danger-soft text-danger"
@@ -213,7 +213,7 @@ export function RbacMatrixPanel() {
                           setView("editor");
                         }}
                         className="font-mono font-bold text-foreground hover:text-primary"
-                        title={r.name}
+                        data-tip={r.name}
                       >
                         {r.code}
                       </button>
@@ -244,7 +244,7 @@ export function RbacMatrixPanel() {
                             <td key={r.code} className="px-2 py-2 text-center">
                               <button
                                 type="button"
-                                title={`${r.name} → ${m.name}: ${
+                                data-tip={`${r.name} → ${m.name}: ${
                                   chip.activeFlags.length ? chip.activeFlags.join(", ") : "no access"
                                 }`}
                                 onClick={() => {
@@ -280,7 +280,7 @@ export function RbacMatrixPanel() {
                   key={r.code}
                   type="button"
                   onClick={() => selectRoleForEdit(r.code)}
-                  className={`w-full rounded-2xl border p-3 text-left transition-colors ${
+                  className={`w-full rounded-xl border p-3 text-left transition-colors ${
                     isSel ? "border-primary bg-accent" : "border-border bg-card hover:bg-muted/50"
                   }`}
                 >
@@ -381,7 +381,7 @@ export function RbacMatrixPanel() {
           {roles.map((r) => {
             const cov = roleCoverage(r.code);
             return (
-              <div key={r.code} className="rounded-2xl border border-border bg-card p-4 shadow-xs">
+              <div key={r.code} className="rounded-xl border border-border bg-card p-4 shadow-xs">
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">

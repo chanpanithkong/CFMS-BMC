@@ -150,7 +150,7 @@ export default function CloseRegisterWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : banner.tone === "danger"
@@ -162,8 +162,8 @@ export default function CloseRegisterWorkspacePage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <Section title="Register Shifts" flush className="lg:col-span-6">
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        <Section title="Register Shifts" flush className="xl:col-span-7">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
@@ -205,7 +205,7 @@ export default function CloseRegisterWorkspacePage() {
         <Section
           title={selectedShift ? `${selectedShift.doc_no} (${selectedShift.currency})` : "Drawer Details"}
           description="Physical cash movements and blind drawer count reconciliation"
-          className="lg:col-span-6"
+          className="xl:col-span-5"
         >
           {!selectedShift ? (
             <p className="khmer-safe py-8 text-center text-sm text-muted-foreground">
@@ -213,7 +213,7 @@ export default function CloseRegisterWorkspacePage() {
             </p>
           ) : (
             <div className="space-y-5">
-              <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-muted/30 p-3.5 text-sm">
+              <div className="grid grid-cols-2 gap-3 rounded-lg border border-border bg-muted/30 p-3.5 text-sm">
                 <div>
                   <p className="khmer-safe text-xs text-muted-foreground">{tr("Opening Float")}</p>
                   <p className="tabular-nums text-lg font-bold text-foreground">
@@ -229,7 +229,7 @@ export default function CloseRegisterWorkspacePage() {
               </div>
 
               {selectedShift.status === "open" ? (
-                <form onSubmit={handleRecordCashEntry} className="rounded-xl border border-border p-3.5 space-y-3">
+                <form onSubmit={handleRecordCashEntry} className="rounded-lg border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
                     {tr("Record Cash In / Payout / Safe Drop")}
                   </p>
@@ -258,7 +258,7 @@ export default function CloseRegisterWorkspacePage() {
               ) : null}
 
               {selectedShift.status !== "closed" ? (
-                <form onSubmit={handleCloseShift} className="rounded-xl border border-border p-3.5 space-y-3">
+                <form onSubmit={handleCloseShift} className="rounded-lg border border-border p-3.5 space-y-3">
                   <p className="khmer-safe text-xs font-bold uppercase text-muted-foreground">
                     {tr("End-of-Shift Cash Count")}
                   </p>

@@ -61,11 +61,9 @@ CFMS-BMC/
 
    | Service | URL | Notes |
    |---|---|---|
-   | **Web Application (via Nginx)** | http://localhost:8080 | Recommended entry point (`/api/v1` + Next.js UI) |
-   | **Next.js Standalone UI** | http://localhost:3010 | Direct frontend container |
-   | **FastAPI OpenAPI / Swagger** | http://localhost:8010/docs | Direct backend API + `/health/ready` |
-   | **MinIO S3 Console** | http://localhost:9001 | `minioadmin` / `minioadmin123` |
-   | **PostgreSQL 16** | `localhost:5433` | `cfms` / `cfms_secret` (DB: `cfms_bmc`) |
+   | **Web Application (nginx)** | http://localhost:8081 | The only entrance: UI, `/api/v1`, `/health/ready` and stored files |
+   | **API documentation** | http://localhost:8081/docs | Swagger, for development; remove its block from `nginx/nginx.conf` on a public server |
+   | **PostgreSQL 16** | `localhost:5433`, from this computer only | `cfms` / `cfms_secret` (DB: `cfms_bmc`) |
 
 ---
 
@@ -94,6 +92,28 @@ When `AUTO_SEED=true`, the platform seeds two outlets (`PP01` BKK1 Flagship CafÃ
 - **QR payments** stay pending until the provider confirms them. No provider is connected, so set `PAYMENT_TEST_MODE=true` in `.env` to have the till confirm them for you. Never do this in production.
 - **Approvals need a second person.** For example, a refund asked for by `cashier` is approved by `supervisor`, and a purchase order by `buyer` is also approved by `supervisor`.
 - **Upgrading an existing database:** migration `20261225_0002` stops if a table or drawer is already open twice. Close one of the two and run it again.
+
+### One year of sample history
+
+To see the dashboard and reports with real volume, load about 25,000 sample orders with their payments, stock, shifts and journals. It adds records dated before the first existing order, runs once per database, and has no undo, so make a backup first:
+
+```powershell
+docker compose exec backend python -m app.services.demo_year
+docker compose exec backend python -m app.services.demo_year --load
+```
+
+The first command only shows the period.
+
+### Staff alerts by Telegram, webhook, SMS and email
+
+An administrator sets them up in **Settings > Messaging**: enter the recipients and the key, switch the channel on, save, then send a test message. Alerts: low stock, unconfirmed payments, late kitchen tickets, drawer differences, and orders ready. Failed messages are tried again for about an hour and a half; the list on the same page shows every outcome.
+
+- **Telegram:** create a bot with `@BotFather`, add it to the group, and use the group's chat ID.
+- **SMS:** a Twilio account, or any gateway that accepts a JSON POST with a bearer key.
+- **Email:** the SMTP server of your provider.
+- **Webhook:** check `X-CFMS-Signature`. It is `sha256=` plus the HMAC-SHA256, made with your signing key, of the `X-CFMS-Timestamp` value, a dot, and the request body. `X-CFMS-Delivery` stays the same when a message is tried again.
+
+Keys are stored encrypted and never shown again. Set `MESSAGING_ENABLED=false` on test copies and restore drills, so nobody gets real messages.
 
 ---
 

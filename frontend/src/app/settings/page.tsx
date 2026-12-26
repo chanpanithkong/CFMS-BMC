@@ -7,6 +7,7 @@ import {
   Download,
   FileCheck2,
   HardDrive,
+  MessageSquare,
   Settings,
   Shield,
   Upload,
@@ -27,9 +28,10 @@ import {
   statusToTone,
 } from "@/components/ui";
 import { RbacMatrixPanel } from "@/components/settings/rbac-matrix-panel";
+import { MessagingPanel } from "@/components/settings/messaging-panel";
 import { apiFetch, downloadFile } from "@/lib/api";
 
-type SettingsTab = "profile" | "users" | "outlets" | "rbac" | "system" | "audit";
+type SettingsTab = "profile" | "users" | "outlets" | "rbac" | "messaging" | "system" | "audit";
 
 export default function SettingsWorkspacePage() {
   const { user, refreshMe, tr } = useAuth();
@@ -128,6 +130,7 @@ export default function SettingsWorkspacePage() {
     { id: "users", label: "Staff Accounts", icon: Users, count: users.length },
     { id: "outlets", label: "Outlets & Taxes", icon: Settings, count: outlets.length },
     { id: "rbac", label: "Roles & Permissions", icon: Shield, count: 12 },
+    { id: "messaging", label: "Messaging", icon: MessageSquare },
     { id: "system", label: "System & Backups", icon: HardDrive, count: health?.backups?.length || 0 },
     { id: "audit", label: "Audit Log", icon: FileCheck2, count: audits.length },
   ];
@@ -180,7 +183,7 @@ export default function SettingsWorkspacePage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : "border-danger/25 bg-danger-soft text-danger"
@@ -200,7 +203,7 @@ export default function SettingsWorkspacePage() {
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`khmer-safe inline-flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+              className={`khmer-safe inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-semibold transition-colors ${
                 active
                   ? "border-primary bg-accent text-primary"
                   : "border-border bg-card text-muted-foreground hover:text-foreground"
@@ -325,6 +328,8 @@ export default function SettingsWorkspacePage() {
           </form>
         </Section>
       ) : null}
+
+      {tab === "messaging" ? <MessagingPanel /> : null}
 
       {/* Tab 2: Users & Accounts */}
       {tab === "users" ? (
@@ -486,7 +491,7 @@ export default function SettingsWorkspacePage() {
                     ? `${info.retention_days || 14}-day rolling retention active`
                     : "Electronic payment verification active";
                 return (
-                  <div key={name} className="flex items-center justify-between rounded-xl border border-border p-3">
+                  <div key={name} className="flex items-center justify-between rounded-lg border border-border p-3">
                     <div>
                       <p className="khmer-safe font-semibold text-foreground">{tr(friendlyNames[name] || name)}</p>
                       <p className="khmer-safe text-muted-foreground">{tr(friendlyDesc)}</p>
@@ -499,7 +504,7 @@ export default function SettingsWorkspacePage() {
               })}
 
               {(health?.backups || []).length > 0 ? (
-                <div className="rounded-xl border border-border bg-muted/30 p-3">
+                <div className="rounded-lg border border-border bg-muted/30 p-3">
                   <p className="khmer-safe mb-2 font-bold text-foreground">{tr("Recent Database Backups")}:</p>
                   {health.backups.map((b: any) => (
                     <div key={b.filename} className="flex justify-between py-1 text-[11px]">
@@ -516,7 +521,7 @@ export default function SettingsWorkspacePage() {
             title="Company Documents & Brand Assets"
             description="Store verified receipts, certificates, and brand files (.jpg, .png, .webp, .pdf) with secure time-limited download links"
             actions={
-              <label className="khmer-safe inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90">
+              <label className="khmer-safe inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-foreground hover:opacity-90">
                 <Upload className="h-3.5 w-3.5" />
                 {tr("Upload Document")}
                 <input type="file" accept=".png,.jpg,.jpeg,.webp,.pdf" onChange={handleUploadAttachment} className="hidden" />
@@ -532,7 +537,7 @@ export default function SettingsWorkspacePage() {
                 attachments.map((att) => (
                   <div
                     key={att.id}
-                    className="flex items-center justify-between rounded-xl border border-border p-3 text-xs"
+                    className="flex items-center justify-between rounded-lg border border-border p-3 text-xs"
                   >
                     <div className="min-w-0">
                       <p className="truncate font-semibold text-foreground">{att.filename}</p>

@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     # Lets staff press "Simulate provider confirmation" for demos and training. Never enable at a trading outlet.
     PAYMENT_TEST_MODE: bool = False
 
+    # false = no Telegram, webhook, SMS or email leaves this system. Use it for restore drills and test copies (SEC-30).
+    MESSAGING_ENABLED: bool = True
+    # Encrypts the saved bot token, SMTP password and so on; empty = derived from JWT_SECRET_KEY.
+    MESSAGING_SECRET_KEY: str = ""
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

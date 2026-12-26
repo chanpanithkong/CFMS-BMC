@@ -2,8 +2,9 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 import uuid
+from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, UploadFile
 from fastapi.responses import Response
 from sqlalchemy import func, select
@@ -71,14 +72,24 @@ router = APIRouter(tags=["M13 CRM, M14 Delivery, M16 Reports, Dashboard & Attach
 @router.get("/dashboard")
 async def get_executive_dashboard(
     outlet_id: str | None = None,
+    period: Literal["today", "7d", "30d", "12m"] = "30d",
     ctx: CurrentUserContext = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Today's figures of the active outlet. A figure is null when the viewer has no access to its records."""
+    """Today's figures of the active outlet, and its sales over a period (by hour for today, by month for a year, else by day). A figure is null when the viewer has no access to its records."""
     oid = target_outlet_id(ctx, {"outlet_id": outlet_id})
     outlet = (await db.execute(select(Outlet).where(Outlet.id == oid))).scalar_one()
     today = compute_trading_date(datetime.now(timezone.utc), outlet.zone, outlet.trading_cutoff)
-    week = [today - timedelta(days=n) for n in range(6, -1, -1)]
+    if period == "12m":
+        months = [divmod(today.year * 12 + today.month - 1 - back, 12) for back in range(11, -1, -1)]
+        firsts = [date(year, month + 1, 1) for year, month in months]
+        spans = [(first, following - timedelta(days=1)) for first, following in zip(firsts, firsts[1:] + [today + timedelta(days=1)])]
+        shift = timedelta(days=365)
+    else:
+        length = {"today": 1, "7d": 7}.get(period, 30)
+        spans = [(day, day) for day in (today - timedelta(days=n) for n in range(length - 1, -1, -1))]
+        shift = timedelta(days=length)
+    start = spans[0][0]
 
     async def count(model: Any, module: str, *criteria: Any) -> int | None:
         if not ctx.can(module, "view"):
@@ -94,41 +105,65 @@ async def get_executive_dashboard(
         "open_shifts": await count(Shift, "FIN", Shift.status == "open"),
         "low_stock_count": None,
     }
-    data: dict[str, Any] = {"trading_date": today.isoformat(), "kpis": kpis, "revenue_series": [], "channel_mix": [], "reorder_queue": [], "recent_collections": []}
+    data: dict[str, Any] = {"trading_date": today.isoformat(), "period": period, "kpis": kpis, "revenue_series": [], "period_totals": None, "channel_mix": [], "reorder_queue": [], "recent_collections": []}
 
     if ctx.can_view_bills:
-        journals = (
+        ledger = [Journal.outlet_id == oid, Journal.currency == outlet.base_currency]
+        rows = (
             await db.execute(
-                select(Journal).where(Journal.outlet_id == oid, Journal.currency == outlet.base_currency, Journal.posting_date.in_(week))
-            )
-        ).scalars().all()
-        revenue = {d: Decimal("0") for d in week}
-        cost = {d: Decimal("0") for d in week}
-        for j in journals:
-            if j.account_code == "400":
-                revenue[j.posting_date] += Decimal(str(j.credit)) - Decimal(str(j.debit))
-            elif j.account_code in {"501", "502", "503"}:
-                cost[j.posting_date] += Decimal(str(j.debit)) - Decimal(str(j.credit))
-        data["revenue_series"] = [
-            {
-                "date": d.strftime("%b %d"),
-                "revenue": float(q_money(revenue[d])),
-                "expenses": float(q_money(cost[d])) if ctx.can_view_cost else 0.0,
-            }
-            for d in week
-        ]
-        settled = (
-            await db.execute(
-                select(Check, Order.channel, Order.business_date)
-                .join(Order, Order.id == Check.order_id)
-                .where(Check.outlet_id == oid, Check.status == "settled", Order.business_date.in_(week))
+                select(Journal.posting_date, Journal.account_code, func.sum(Journal.credit), func.sum(Journal.debit))
+                .where(*ledger, Journal.posting_date.between(start - shift, today), Journal.account_code.in_(["400", "501", "502", "503"]))
+                .group_by(Journal.posting_date, Journal.account_code)
             )
         ).all()
-        kpis["net_sales_usd"] = float(q_money(revenue[today]))
-        kpis["settled_checks"] = sum(1 for _, _, day in settled if day == today)
+        revenue: dict[date, Decimal] = {}
+        cost: dict[date, Decimal] = {}
+        for day, account, credit, debit in rows:
+            net = Decimal(str(credit)) - Decimal(str(debit))
+            side, amount = (revenue, net) if account == "400" else (cost, -net)
+            side[day] = side.get(day, Decimal("0")) + amount
+
+        def total(side: dict[date, Decimal], first: date, last: date) -> Decimal:
+            return sum((v for d, v in side.items() if first <= d <= last), Decimal("0"))
+
+        see_cost = ctx.can_view_cost
+        data["revenue_series"] = [
+            {
+                "date": first.isoformat(),
+                "revenue": float(q_money(total(revenue, first, last))),
+                "expenses": float(q_money(total(cost, first, last))) if see_cost else None,
+            }
+            for first, last in spans
+        ]
+        # Today is not over, so the comparison uses complete days only, and only if the earlier period has records.
+        yesterday = today - timedelta(days=1)
+        earlier = total(revenue, start - shift, yesterday - shift)
+        oldest = (await db.execute(select(func.min(Journal.posting_date)).where(*ledger))).scalar_one()
+        comparable = earlier > 0 and oldest is not None and oldest <= start - shift
+        data["period_totals"] = {
+            "revenue": float(q_money(total(revenue, start, today))),
+            "expenses": float(q_money(total(cost, start, today))) if see_cost else None,
+            "revenue_change_pct": round(float((total(revenue, start, yesterday) / earlier - 1) * 100), 1) if comparable else None,
+        }
+        if period == "today":
+            data["revenue_series"], before = await _sales_by_hour(db, ledger, outlet, today, see_cost)
+            now_total = total(revenue, today, today)
+            data["period_totals"]["revenue_change_pct"] = round(float((now_total / before - 1) * 100), 1) if before > 0 else None
+        settled = [Check.outlet_id == oid, Check.status == "settled"]
+        kpis["net_sales_usd"] = float(q_money(revenue.get(today, Decimal("0"))))
+        kpis["settled_checks"] = int(
+            (await db.execute(select(func.count(Check.id)).join(Order, Order.id == Check.order_id).where(*settled, Order.business_date == today))).scalar_one()
+        )
         mix = {"takeaway": Decimal("0"), "dine_in": Decimal("0"), "delivery": Decimal("0")}
-        for check, channel, _ in settled:
-            mix[channel] = mix.get(channel, Decimal("0")) + Decimal(str(check.total))
+        for channel, amount in (
+            await db.execute(
+                select(Order.channel, func.sum(Check.total))
+                .join(Order, Order.id == Check.order_id)
+                .where(*settled, Order.business_date.between(start, today))
+                .group_by(Order.channel)
+            )
+        ).all():
+            mix[channel] = Decimal(str(amount))
         data["channel_mix"] = [{"channel": k, "amount": float(q_money(v))} for k, v in mix.items()]
         receipts = (
             await db.execute(select(Receipt).where(Receipt.outlet_id == oid).order_by(Receipt.issued_at.desc()).limit(8))
@@ -139,6 +174,50 @@ async def get_executive_dashboard(
         data["reorder_queue"] = await _reorder_queue(db, oid, today)
         kpis["low_stock_count"] = len(data["reorder_queue"])
     return ok(data)
+
+
+async def _sales_by_hour(
+    db: AsyncSession, ledger: list[Any], outlet: Outlet, today: date, see_cost: bool
+) -> tuple[list[dict[str, Any]], Decimal]:
+    """Today's sales by the clock of the outlet, from the hour before the first sale until now, and yesterday's revenue up to this time."""
+    zone = ZoneInfo(outlet.zone)
+    now = datetime.now(timezone.utc)
+    hour, minute = (int(x) for x in outlet.trading_cutoff.split(":")[:2])
+    opening = datetime(today.year, today.month, today.day, hour, minute, tzinfo=zone).astimezone(timezone.utc)
+    last = max(0, int((now - opening).total_seconds() // 3600))
+    revenue = [Decimal("0")] * (last + 1)
+    cost = [Decimal("0")] * (last + 1)
+    before = Decimal("0")
+    rows = (
+        await db.execute(
+            select(Journal.posting_date, Journal.created_at, Journal.account_code, Journal.credit - Journal.debit).where(
+                *ledger, Journal.posting_date.in_([today, today - timedelta(days=1)]), Journal.account_code.in_(["400", "501", "502", "503"])
+            )
+        )
+    ).all()
+    for day, booked, account, amount in rows:
+        booked = booked if booked.tzinfo else booked.replace(tzinfo=timezone.utc)
+        net = Decimal(str(amount))
+        if day != today:
+            if account == "400" and booked <= now - timedelta(days=1):
+                before += net
+            continue
+        slot = min(last, max(0, int((booked - opening).total_seconds() // 3600)))
+        if account == "400":
+            revenue[slot] += net
+        else:
+            cost[slot] -= net
+    first = next((n for n in range(last + 1) if revenue[n] or cost[n]), 0)
+    series = [
+        {
+            "date": today.isoformat(),
+            "hour": f"{(hour + n) % 24:02d}:{minute:02d}",
+            "revenue": float(q_money(revenue[n])),
+            "expenses": float(q_money(cost[n])) if see_cost else None,
+        }
+        for n in range(max(0, first - 1), last + 1)
+    ]
+    return series, before
 
 
 async def _reorder_queue(db: AsyncSession, outlet_id: uuid.UUID, today: date) -> list[dict[str, Any]]:

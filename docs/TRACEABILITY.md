@@ -245,7 +245,7 @@ Items not listed here are covered by the tests above or by the code they name. T
 | INT-01 Payment provider | partial | Signed webhook, manual verification by reference, uncertain-payment alerts, test mode. | No live KHQR provider is connected. |
 | INT-03 Printers and drawers | partial | A print queue with retry; receipts as PDF. | No printer or cash-drawer driver. |
 | INT-04 Delivery partner | partial | Orders are accepted, matched, reviewed and settled through the API. | No live partner connection. |
-| INT-05 Messaging | partial | Consent is checked before sending. | No SMS or chat gateway. |
+| INT-05 Messaging | partial | Staff alerts by Telegram, webhook, SMS and email, sent once each, with retries and a delivery log (`test_messaging.py`). | No messages to guests yet. They need the consent check for each purpose. |
 
 ## How unclear points were read
 

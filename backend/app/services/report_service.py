@@ -4,7 +4,7 @@ M16 reports RPT-01..RPT-18, computed as defined in the SRS report catalogue.
 Every report works on the outlets the viewer is assigned to, honours the trading-date filter, keeps currencies apart and
 leaves out cost columns for roles without cost visibility (FR-129, SEC-06).
 """
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -44,6 +44,8 @@ from app.models.rec_inv_pur_cnt_crm_dlv_rpt import (
 from app.services.common import compute_trading_date, q_money
 
 ZERO = Decimal("0")
+# PostgreSQL takes at most 32,767 parameters in one statement, so long id lists are read in parts.
+IDS_PER_QUERY = 10_000
 
 REPORT_CATALOGUE: list[dict[str, str]] = [
     {"code": "RPT-01", "title": "Daily outlet sales", "domain": "Checks & Billing", "permission": "bil.checks:V"},
@@ -99,14 +101,27 @@ class Scope:
             stmt = stmt.where(model.outlet_id.in_(list(self.outlets)))
         return list((await self.db.execute(stmt)).scalars().all())
 
-    async def by_id(self, model: Any, ids: set[uuid.UUID] | None = None) -> dict[uuid.UUID, Any]:
-        stmt = select(model).where(model.tenant_id == self.ctx.tenant_id)
+    async def by_id(self, model: Any, ids: Iterable[uuid.UUID] | None = None) -> dict[uuid.UUID, Any]:
         if ids is not None:
-            stmt = stmt.where(model.id.in_(list(ids)))
+            return {x.id: x for x in await self.linked(model, model.id, ids)}
+        stmt = select(model).where(model.tenant_id == self.ctx.tenant_id)
         return {x.id: x for x in (await self.db.execute(stmt)).scalars().all()}
 
+    async def linked(self, model: Any, column: Any, ids: Iterable[uuid.UUID]) -> list[Any]:
+        """All rows whose column holds one of the ids, however many ids there are."""
+        wanted, found = list(ids), []
+        for start in range(0, len(wanted), IDS_PER_QUERY):
+            stmt = select(model).where(model.tenant_id == self.ctx.tenant_id, column.in_(wanted[start:start + IDS_PER_QUERY]))
+            found.extend((await self.db.execute(stmt)).scalars().all())
+        return found
+
     async def orders(self) -> dict[uuid.UUID, Order]:
-        return {o.id: o for o in await self.rows(Order) if self.covers(o.business_date)}
+        period = []
+        if self.date_from is not None:
+            period.append(Order.business_date >= self.date_from)
+        if self.date_to is not None:
+            period.append(Order.business_date <= self.date_to)
+        return {o.id: o for o in await self.rows(Order, *period)}
 
 
 def _dec(value: Any) -> Decimal:
@@ -142,7 +157,7 @@ async def _paid_lines(s: Scope) -> list[tuple[Order, OrderLine, Decimal]]:
     }
     if not paid:
         return []
-    check_lines = (await s.db.execute(select(CheckLine).where(CheckLine.check_id.in_(list(paid))))).scalars().all()
+    check_lines = await s.linked(CheckLine, CheckLine.check_id, paid)
     lines = await s.by_id(OrderLine, {cl.line_id for cl in check_lines})
     return [(orders[paid[cl.check_id].order_id], lines[cl.line_id], _dec(cl.net)) for cl in check_lines if cl.line_id in lines]
 
@@ -192,8 +207,10 @@ async def _menu_mix(s: Scope) -> list[dict[str, Any]]:
         g[1] += net
     orders = await s.orders()
     remade = [r.replacement_id for r in (await s.by_id(Remake)).values() if r.replacement_id]
-    for item in (await s.by_id(TicketItem, set(remade))).values() if remade else []:
-        line = (await s.by_id(OrderLine, {item.line_id})).get(item.line_id)
+    remade_items = (await s.by_id(TicketItem, set(remade))).values()
+    remade_lines = await s.by_id(OrderLine, {item.line_id for item in remade_items})
+    for item in remade_items:
+        line = remade_lines.get(item.line_id)
         if line is not None and line.order_id in orders:
             order = orders[line.order_id]
             g = groups.setdefault((*names[line.variant_id], order.channel, s.outlets[order.outlet_id].base_currency), [ZERO, ZERO, ZERO])
@@ -214,7 +231,7 @@ async def _modifier_uptake(s: Scope) -> list[dict[str, Any]]:
     """RPT-03: units with the option divided by the units on which it could be chosen."""
     s.columns = ["item", "option", "units_with_option", "eligible_units", "uptake_pct", "extra_revenue"]
     orders = await s.orders()
-    lines = [x for x in (await s.by_id(OrderLine)).values() if x.order_id in orders and x.line_state != "voided" and orders[x.order_id].status != "cancelled"]
+    lines = [x for x in await s.linked(OrderLine, OrderLine.order_id, orders) if x.line_state != "voided" and orders[x.order_id].status != "cancelled"]
     item_of = {v.id: v.item_id for v in (await s.by_id(Variant)).values()}
     units: dict[uuid.UUID, Decimal] = {}
     for x in lines:
@@ -222,10 +239,9 @@ async def _modifier_uptake(s: Scope) -> list[dict[str, Any]]:
     quantity = {x.id: _dec(x.quantity) for x in lines}
     chosen: dict[uuid.UUID, dict[uuid.UUID, Decimal]] = {}
     revenue: dict[uuid.UUID, Decimal] = {}
-    for lo in (await s.by_id(LineOption)).values():
-        if lo.line_id in quantity:
-            chosen.setdefault(lo.option_id, {})[lo.line_id] = quantity[lo.line_id]
-            revenue[lo.option_id] = revenue.get(lo.option_id, ZERO) + _dec(lo.price_delta) * _dec(lo.quantity) * quantity[lo.line_id]
+    for lo in await s.linked(LineOption, LineOption.line_id, quantity):
+        chosen.setdefault(lo.option_id, {})[lo.line_id] = quantity[lo.line_id]
+        revenue[lo.option_id] = revenue.get(lo.option_id, ZERO) + _dec(lo.price_delta) * _dec(lo.quantity) * quantity[lo.line_id]
     groups, items = await s.by_id(ModifierGroup), await s.by_id(MenuItem)
     rows = []
     for option in (await s.by_id(Option)).values():
@@ -272,8 +288,8 @@ async def _preparation_time(s: Scope) -> list[dict[str, Any]]:
     stations = {x.id: x for x in await s.rows(Station)}
     tickets = {t.id: t for t in await s.rows(Ticket) if s.covers_time(t.sent_at, t.outlet_id)}
     seconds: dict[uuid.UUID, list[int]] = {}
-    for item in (await s.by_id(TicketItem)).values():
-        if item.ticket_id in tickets and item.started_at and item.ready_at and item.state_code == "ready":
+    for item in await s.linked(TicketItem, TicketItem.ticket_id, tickets):
+        if item.started_at and item.ready_at and item.state_code == "ready":
             seconds.setdefault(tickets[item.ticket_id].station_id, []).append(max(0, int((item.ready_at - item.started_at).total_seconds())))
     rows = []
     for station_id, values in seconds.items():
@@ -292,8 +308,11 @@ async def _voids_and_remakes(s: Scope) -> list[dict[str, Any]]:
     """RPT-06: each original item with its chain of replacements, and voided lines; starts and charges are separate."""
     s.columns = ["kind", "item", "reason", "replacements", "preparation_starts", "charged_units"]
     orders, names = await s.orders(), await _menu_names(s)
-    lines = {x.id: x for x in (await s.by_id(OrderLine)).values() if x.order_id in orders}
-    items = {i.id: i for i in (await s.by_id(TicketItem)).values() if i.line_id in lines}
+    lines = {x.id: x for x in await s.linked(OrderLine, OrderLine.order_id, orders)}
+    items = {i.id: i for i in await s.linked(TicketItem, TicketItem.line_id, lines)}
+    starts: dict[uuid.UUID, int] = {}
+    for i in items.values():
+        starts[i.line_id] = starts.get(i.line_id, 0) + (1 if i.started_at else 0)
     remakes = [r for r in (await s.by_id(Remake)).values() if r.replacement_id and r.ticket_item_id in items]
     next_item = {r.ticket_item_id: r for r in remakes}
     replacements = {r.replacement_id for r in remakes}
@@ -322,7 +341,7 @@ async def _voids_and_remakes(s: Scope) -> list[dict[str, Any]]:
         rows.append(
             {
                 "kind": "void", "item": " ".join(names[line.variant_id]), "reason": reasons_by_line.get(key, "—"), "replacements": 0,
-                "preparation_starts": sum(1 for i in items.values() if i.line_id == line.id and i.started_at), "charged_units": 0.0,
+                "preparation_starts": starts.get(line.id, 0), "charged_units": 0.0,
             }
         )
     return rows
@@ -385,15 +404,15 @@ async def _drawer_variance(s: Scope) -> list[dict[str, Any]]:
 async def _recipe_margin(s: Scope) -> list[dict[str, Any]]:
     """RPT-11: the lots actually issued per sold item, against the net proceeds of that item."""
     s.columns = ["item", "size", "currency", "net_proceeds"] + (["actual_input_cost", "contribution", "margin_pct"] if s.show_cost else [])
-    line_of_item = {i.id: i.line_id for i in (await s.by_id(TicketItem)).values()}
+    paid = await _paid_lines(s)
+    line_of_item = {i.id: i.line_id for i in await s.linked(TicketItem, TicketItem.line_id, {line.id for _, line, _ in paid})}
     cost: dict[uuid.UUID, Decimal] = {}
-    for u in await s.rows(UsageEvent, UsageEvent.ticket_item_id.is_not(None)):
-        line_id = line_of_item.get(u.ticket_item_id)
-        if line_id:
-            cost[line_id] = cost.get(line_id, ZERO) + _dec(u.quantity) * _dec(u.unit_cost)
+    for u in await s.linked(UsageEvent, UsageEvent.ticket_item_id, line_of_item):
+        line_id = line_of_item[u.ticket_item_id]
+        cost[line_id] = cost.get(line_id, ZERO) + _dec(u.quantity) * _dec(u.unit_cost)
     names = await _menu_names(s)
     groups: dict[tuple, list[Decimal]] = {}
-    for order, line, net in await _paid_lines(s):
+    for order, line, net in paid:
         g = groups.setdefault((*names[line.variant_id], s.outlets[order.outlet_id].base_currency), [ZERO, ZERO])
         g[0] += net
         g[1] += cost.get(line.id, ZERO)

@@ -145,7 +145,7 @@ export default function MyAccountPage() {
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : banner.tone === "danger"
@@ -207,7 +207,7 @@ export default function MyAccountPage() {
           >
             {user?.mfa_enabled ? (
               <div className="space-y-3">
-                <div className="rounded-xl border border-success/25 bg-success-soft p-3 text-xs text-success">
+                <div className="rounded-lg border border-success/25 bg-success-soft p-3 text-xs text-success">
                   {tr("Two-factor authentication is active on your account.")}
                 </div>
                 <div>
@@ -232,7 +232,7 @@ export default function MyAccountPage() {
               </Button>
             ) : (
               <form onSubmit={handleEnable2fa} className="space-y-3">
-                <div className="rounded-xl border border-border bg-muted/40 p-3 text-xs">
+                <div className="rounded-lg border border-border bg-muted/40 p-3 text-xs">
                   <p className="khmer-safe font-semibold text-foreground">{tr("Authenticator Setup Key")}:</p>
                   <p className="mt-1 font-mono text-sm font-bold text-primary">{totpSecret}</p>
                 </div>
@@ -282,7 +282,7 @@ export default function MyAccountPage() {
                         </td>
                         <td className="px-4 py-2.5">
                           {!s.revoked_at && !s.is_current ? (
-                            <Button variant="ghost" size="xs" onClick={() => handleRevokeSession(s.id)}>
+                            <Button variant="ghost" size="xs" aria-label={tr("Sign out this device")} onClick={() => handleRevokeSession(s.id)}>
                               <Trash2 className="h-3.5 w-3.5 text-danger" />
                             </Button>
                           ) : null}

@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Bell,
   Building2,
+  CalendarDays,
   Check,
   ChefHat,
   ChevronDown,
@@ -21,6 +22,7 @@ import {
   Menu,
   Moon,
   Package,
+  PanelLeft,
   Plus,
   Receipt,
   Scale,
@@ -36,9 +38,16 @@ import {
   UtensilsCrossed,
   Wallet,
 } from "lucide-react";
-import { AccentColor, FontScale, useAuth } from "@/components/auth-provider";
+import { ACCENTS, AccentColor, FontScale, useAuth } from "@/components/auth-provider";
+import { LanguageMenu } from "@/components/language-menu";
 import { Badge, Button, Input, Modal, useDismissPopover } from "@/components/ui";
 import { apiFetch, formatKHR } from "@/lib/api";
+
+/** The rounded controls of the header. */
+const CONTROL = "h-10 rounded-full border border-border bg-card shadow-[0_1px_2px_0_rgb(0_0_0/0.04)]";
+const POPOVER = "absolute right-0 z-50 mt-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl";
+const SEGMENT = "khmer-safe flex min-h-6 items-center gap-1 rounded-md px-2 text-xs font-medium";
+const segment = (on: boolean) => `${SEGMENT} ${on ? "bg-card text-foreground shadow-sm ring-1 ring-border" : "text-muted-foreground"}`;
 
 interface NavItem {
   label: string;
@@ -258,7 +267,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     accent,
     fontScale,
     idleLocked,
-    setLocale,
     setTheme,
     setAccent,
     setFontScale,
@@ -275,6 +283,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     "Floor & Tables": true,
     "Orders & Service": true,
   });
+
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => setCollapsed(window.localStorage.getItem("cfms_sidebar") === "collapsed"), []);
+  const changeCollapsed = (next: boolean) => {
+    setCollapsed(next);
+    window.localStorage.setItem("cfms_sidebar", next ? "collapsed" : "open");
+  };
+
+  // The trading day turns at the outlet's cutoff, not at midnight.
+  const [tradingDay, setTradingDay] = useState("");
+  useEffect(() => {
+    const [h, m] = (activeOutlet?.trading_cutoff || "04:00").split(":").map(Number);
+    const show = () =>
+      setTradingDay(new Date(Date.now() - (h * 60 + (m || 0)) * 60_000).toLocaleDateString("en-CA", { timeZone: "Asia/Phnom_Penh" }));
+    show();
+    const timer = setInterval(show, 60_000);
+    return () => clearInterval(timer);
+  }, [activeOutlet?.trading_cutoff]);
 
   // Header Popovers
   const [quickOpen, setQuickOpen] = useState(false);
@@ -363,177 +389,222 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const workspace = PRIMARY_WORKSPACES.find((w) => w.href === pathname);
+  const area = MODULE_GROUPS.find((g) => g.items.some((i) => pathname === i.href || pathname.startsWith(`${i.href}/`)));
+  const areaItem = area?.items.find((i) => pathname === i.href || pathname.startsWith(`${i.href}/`));
+  const here = { section: area?.title || "Workspaces", label: areaItem?.label || workspace?.label || "My Account" };
+  const mini = collapsed && !sidebarOpen;
+
+  const itemClass = (active: boolean) =>
+    `khmer-safe group relative flex min-h-10 items-center gap-3 rounded-lg text-[0.9rem] transition-colors ${mini ? "justify-center px-0" : "px-3"} ${
+      active
+        ? "bg-card font-medium text-foreground shadow-[0_1px_2px_0_rgb(0_0_0/0.06)] ring-1 ring-sidebar-border"
+        : "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+    }`;
+  const iconClass = (active: boolean) =>
+    `size-[18px] shrink-0 ${active ? "text-primary" : "text-muted-foreground group-hover:text-sidebar-accent-foreground"}`;
+
   return (
-    <div className="flex min-h-screen bg-background text-foreground">
+    <div className="flex min-h-screen bg-sidebar text-foreground">
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen ? (
-        <div
-          onClick={() => setSidebarOpen(false)}
-          className="fixed inset-0 z-40 bg-black/50 lg:hidden"
-        />
+        <div onClick={() => setSidebarOpen(false)} className="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm lg:hidden" />
       ) : null}
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-68 flex-col border-r border-border bg-card transition-transform lg:static lg:translate-x-0 ${
-          sidebarOpen ? "translate-x-0" : "-translate-x-full"
-        }`}
+        data-tip-side={mini ? "right" : undefined}
+        className={`fixed inset-y-0 left-0 z-50 flex h-screen shrink-0 flex-col bg-sidebar text-sidebar-foreground transition-[width,transform] duration-200 lg:sticky lg:top-0 lg:z-20 lg:translate-x-0 ${
+          mini ? "w-16" : "w-[17rem]"
+        } ${sidebarOpen ? "translate-x-0 border-r border-sidebar-border shadow-2xl" : "-translate-x-full"}`}
       >
         {/* Brand Header */}
-        <div className="flex h-16 items-center gap-3 border-b border-border px-4">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-            <Coffee className="h-5 w-5" />
-          </div>
-          <div className="min-w-0">
-            <p className="khmer-safe truncate text-sm font-bold text-foreground">
-              {locale === "km" && tenant?.name_km ? tenant.name_km : tenant?.name || "ICT BMC Café & Bistro"}
-            </p>
-            <p className="khmer-safe truncate text-[11px] font-medium text-muted-foreground">
-              {tr("Café & Restaurant Suite")}
-            </p>
-          </div>
+        <div className={`flex h-16 shrink-0 items-center ${mini ? "justify-center" : "px-4"}`}>
+          <Link href="/" aria-label={tr("Dashboard")} className="flex min-w-0 items-center gap-3 rounded-lg">
+            <span className="relative grid size-9 shrink-0 place-items-center rounded-xl bg-gradient-to-br from-primary to-primary/75 text-primary-foreground shadow-sm ring-1 ring-primary/20">
+              <Coffee className="size-[18px]" />
+              <span className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full border-2 border-sidebar bg-gold" aria-hidden />
+            </span>
+            {!mini ? (
+              <span className="min-w-0">
+                <span className="khmer-safe block truncate text-[15px] font-semibold !leading-snug tracking-tight text-foreground">
+                  {locale === "km" && tenant?.name_km ? tenant.name_km : tenant?.name || "ICT BMC Café & Bistro"}
+                </span>
+                <span className="khmer-safe block truncate text-[11px] !leading-snug text-muted-foreground">{tr("Café & Restaurant Suite")}</span>
+              </span>
+            ) : null}
+          </Link>
         </div>
 
         {/* Navigation Scroll Area */}
-        <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-          <div>
-            <p className="khmer-safe mb-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+        <nav aria-label={tr("Main menu")} className="scrollbar-thin flex-1 overflow-y-auto px-2 pb-3 pt-1">
+          {!mini ? (
+            <p className="khmer-safe px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               {tr("Operations & Workspaces")}
             </p>
-            <div className="space-y-0.5">
-              {visibleWorkspaces.map((item) => {
-                const Icon = item.icon;
-                const active = pathname === item.href;
-                return (
+          ) : null}
+          <ul className="space-y-1">
+            {visibleWorkspaces.map((item) => {
+              const Icon = item.icon;
+              const active = pathname === item.href;
+              return (
+                <li key={item.href}>
                   <Link
-                    key={item.href}
                     href={item.href}
                     onClick={() => setSidebarOpen(false)}
-                    className={`khmer-safe flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-sm font-medium transition-colors ${
-                      active
-                        ? "bg-accent font-semibold text-primary"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                    }`}
+                    aria-current={active ? "page" : undefined}
+                    aria-label={mini ? tr(item.label) : undefined}
+                    className={itemClass(active)}
                   >
-                    <Icon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{tr(item.label)}</span>
+                    <Icon className={iconClass(active)} />
+                    {!mini ? <span className="flex-1 truncate">{tr(item.label)}</span> : null}
                   </Link>
-                );
-              })}
-            </div>
-          </div>
+                </li>
+              );
+            })}
+          </ul>
 
-          <div>
-            <p className="khmer-safe mb-2 px-2.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          {mini ? (
+            <div className="mx-2 my-3 h-px bg-sidebar-border" />
+          ) : (
+            <p className="khmer-safe mt-4 px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
               {tr("Back Office & Management")}
             </p>
-            <div className="space-y-1">
-              {visibleGroups.map((group) => {
-                const Icon = group.icon;
-                const hasActiveChild = group.items.some((i) => pathname === i.href);
-                const isOpen = expandedGroups[group.title] ?? hasActiveChild;
-                return (
-                  <div key={group.title}>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedGroups((prev) => ({ ...prev, [group.title]: !isOpen }))
-                      }
-                      className={`khmer-safe flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-xs font-semibold transition-colors ${
-                        hasActiveChild ? "text-primary" : "text-foreground/85 hover:bg-muted"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                        <span className="truncate">{tr(group.title)}</span>
-                      </span>
-                      <ChevronRight
-                        className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform ${
-                          isOpen ? "rotate-90" : ""
-                        }`}
-                      />
-                    </button>
-                    {isOpen ? (
-                      <div className="mt-0.5 ml-4 space-y-0.5 border-l border-border pl-2.5">
-                        {group.items.map((sub) => {
-                          const subActive = pathname === sub.href;
-                          return (
+          )}
+          <ul className="space-y-1">
+            {visibleGroups.map((group) => {
+              const Icon = group.icon;
+              const hasActiveChild = area?.title === group.title;
+              const isOpen = !mini && (expandedGroups[group.title] ?? hasActiveChild);
+              return (
+                <li key={group.title}>
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    aria-label={mini ? tr(group.title) : undefined}
+                    onClick={() => {
+                      if (mini) changeCollapsed(false);
+                      setExpandedGroups((prev) => ({ ...prev, [group.title]: mini || !isOpen }));
+                    }}
+                    className={`w-full text-left ${itemClass(mini && hasActiveChild)}`}
+                  >
+                    <Icon className={iconClass(hasActiveChild)} />
+                    {!mini ? (
+                      <>
+                        <span className={`flex-1 truncate ${hasActiveChild ? "font-medium text-foreground" : ""}`}>{tr(group.title)}</span>
+                        <ChevronRight className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${isOpen ? "rotate-90" : ""}`} />
+                      </>
+                    ) : null}
+                  </button>
+                  {isOpen ? (
+                    <ul className="ml-[21px] mt-1 space-y-0.5 border-l border-sidebar-border pl-3">
+                      {group.items.map((sub) => {
+                        const active = areaItem?.href === sub.href;
+                        return (
+                          <li key={sub.href}>
                             <Link
-                              key={sub.href}
                               href={sub.href}
                               onClick={() => setSidebarOpen(false)}
-                              className={`khmer-safe block truncate rounded-lg px-2 py-1.5 text-xs transition-colors ${
-                                subActive
-                                  ? "bg-accent font-semibold text-primary"
-                                  : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                              aria-current={active ? "page" : undefined}
+                              className={`khmer-safe block truncate rounded-lg px-2.5 py-1.5 text-[13px] transition-colors ${
+                                active
+                                  ? "bg-card font-medium text-foreground shadow-[0_1px_2px_0_rgb(0_0_0/0.06)] ring-1 ring-sidebar-border"
+                                  : "text-sidebar-foreground/85 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                               }`}
                             >
                               {tr(sub.label)}
                             </Link>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
         </nav>
 
-        {/* Sidebar Footer */}
-        <div className="border-t border-border p-3 text-xs text-muted-foreground">
-          <div className="flex items-center justify-between">
-            <span className="khmer-safe font-medium text-foreground">
-              {activeOutlet ? `${activeOutlet.code} · ${tr("Cutoff")} ${activeOutlet.trading_cutoff}` : "PP01"}
-            </span>
-            <Badge tone="success" dot>
-              {tr("Online")}
-            </Badge>
+        {/* Who is working, and where */}
+        {!mini && user ? (
+          <div className="p-2 pt-1">
+            <div className="rounded-xl border border-sidebar-border bg-background/70 px-3 py-2.5 shadow-[0_1px_2px_0_rgb(0_0_0/0.04)]">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="khmer-safe min-w-0 truncate text-sm font-semibold text-foreground">{user.full_name}</span>
+                <span className="ml-auto shrink-0 rounded-md bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium text-sidebar-accent-foreground">{roles[0]}</span>
+              </div>
+              <div className="mt-2 flex items-baseline gap-2 border-t border-sidebar-border pt-2 text-xs">
+                <span className="khmer-safe min-w-0 flex-1 truncate">
+                  {locale === "km" && activeOutlet?.name_km ? activeOutlet.name_km : activeOutlet?.name}
+                </span>
+                <span className="khmer-safe shrink-0 text-[10.5px] text-muted-foreground">
+                  {tr("Cutoff")} {activeOutlet?.trading_cutoff}
+                </span>
+              </div>
+            </div>
           </div>
-        </div>
+        ) : null}
       </aside>
 
-      {/* Main Content Wrapper */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Enterprise Header */}
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-border bg-card/90 px-4 backdrop-blur-md lg:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
+      {/* Framed page */}
+      <div className="flex min-w-0 flex-1 flex-col lg:py-2 lg:pr-2">
+        <div className="flex min-h-screen flex-1 flex-col bg-background shadow-[0_1px_3px_0_rgb(0_0_0/0.05)] lg:min-h-[calc(100vh-1rem)] lg:rounded-xl lg:border lg:border-border">
+        <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center gap-2 border-b border-border bg-background/90 px-3 backdrop-blur lg:rounded-t-xl lg:px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              className="rounded-xl border border-border p-2 text-muted-foreground hover:bg-muted lg:hidden"
+              aria-label={tr("Open menu")}
+              className="grid size-9 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground lg:hidden"
             >
-              <Menu className="h-4 w-4" />
+              <Menu className="size-4" />
             </button>
+            <button
+              type="button"
+              onClick={() => changeCollapsed(!collapsed)}
+              aria-label={tr(collapsed ? "Expand menu" : "Collapse menu")}
+              className="hidden size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground lg:grid"
+            >
+              <PanelLeft className="size-4" />
+            </button>
+            <div className="mx-0.5 hidden h-4 w-px bg-border lg:block" />
+            <div className="khmer-safe hidden min-w-0 max-w-72 shrink-0 items-center gap-1.5 text-sm xl:flex">
+              <span className="hidden whitespace-nowrap text-muted-foreground 2xl:inline">{tr(here.section)}</span>
+              <ChevronRight className="hidden size-3.5 shrink-0 text-muted-foreground 2xl:block" />
+              <span className="truncate font-medium">{tr(here.label)}</span>
+            </div>
 
             {/* Ctrl+K Search Trigger */}
             <button
               type="button"
               onClick={() => setPaletteOpen(true)}
-              className="khmer-safe flex min-w-0 items-center gap-2.5 rounded-xl border border-border bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              aria-label={tr("Search orders, receipts, menu, SKU...")}
+              className={`${CONTROL} khmer-safe flex min-w-0 max-w-md items-center gap-2.5 px-3 text-left text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground sm:flex-1 xl:mx-auto xl:px-3.5`}
             >
               <Search className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden truncate sm:inline">{tr("Search orders, receipts, menu, SKU...")}</span>
-              <kbd className="shrink-0 whitespace-nowrap rounded border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] font-semibold">
+              <span className="hidden flex-1 truncate sm:inline">{tr("Search orders, receipts, menu, SKU...")}</span>
+              <kbd className="hidden shrink-0 whitespace-nowrap rounded-md border border-border bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] font-medium md:inline">
                 Ctrl+K
               </kbd>
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap sm:gap-2">
             {/* Quick Create Popover */}
             <div ref={quickRef} className="relative">
-              <Button
-                variant="secondary"
-                size="sm"
+              <button
+                type="button"
                 onClick={() => setQuickOpen((v) => !v)}
+                aria-expanded={quickOpen}
+                aria-label={tr("Quick Action")}
+                className="khmer-safe inline-flex h-10 items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-semibold text-primary-foreground shadow-[0_1px_2px_0_rgb(0_0_0/0.08)] transition-all hover:bg-primary/90 active:scale-[0.98]"
               >
-                <Plus className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">{tr("Quick Action")}</span>
-              </Button>
+                <Plus className="size-3.5" />
+                <span className="hidden xl:inline">{tr("Quick Action")}</span>
+                <ChevronDown className={`hidden size-3 transition-transform xl:inline ${quickOpen ? "rotate-180" : ""}`} />
+              </button>
               {quickOpen ? (
-                <div className="absolute right-0 mt-2 w-56 rounded-2xl border border-border bg-card p-1.5 shadow-xl">
+                <div className={`${POPOVER} w-64 p-1.5`}>
                   {[
                     { label: "New Counter Order (POS)", href: "/ord/workspace", mod: "ORD", action: "create" },
                     { label: "Seat Dining Table", href: "/flr/dining-tables", mod: "FLR", action: "execute" },
@@ -551,9 +622,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           setQuickOpen(false);
                           router.push(act.href);
                         }}
-                        className="khmer-safe flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-foreground hover:bg-muted"
+                        className="khmer-safe flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-foreground transition-colors hover:bg-accent"
                       >
-                        <Plus className="h-3.5 w-3.5 text-primary" />
+                        <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-accent text-primary">
+                          <Plus className="size-3.5" />
+                        </span>
                         {tr(act.label)}
                       </button>
                     ))}
@@ -568,13 +641,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 aria-haspopup="listbox"
                 aria-expanded={branchOpen}
                 onClick={() => setBranchOpen((v) => !v)}
-                className="khmer-safe inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground shadow-xs transition-colors hover:border-primary/40"
+                className={`${CONTROL} khmer-safe inline-flex items-center gap-2 px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/40`}
               >
                 <Building2 className="h-3.5 w-3.5 text-primary" />
-                <span className="rounded-full bg-accent px-1.5 py-0.5 font-mono text-[11px] font-bold text-primary">
+                <span className="font-mono text-[11px] font-bold text-primary">
                   {activeOutlet?.code || "PP01"}
                 </span>
-                <span className="hidden max-w-[150px] truncate xl:inline">
+                <span className="hidden max-w-[150px] truncate 2xl:inline">
                   {locale === "km" && activeOutlet?.name_km ? activeOutlet.name_km : activeOutlet?.name}
                 </span>
                 <ChevronDown className={`h-3.5 w-3.5 text-muted-foreground transition-transform ${branchOpen ? "rotate-180" : ""}`} />
@@ -582,7 +655,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               {branchOpen ? (
                 <div
                   role="listbox"
-                  className="absolute right-0 mt-2 w-72 rounded-2xl border border-border bg-card p-1.5 shadow-xl"
+                  className={`${POPOVER} w-72 p-1.5`}
                 >
                   <p className="khmer-safe px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
                     {tr("Authorized Outlets")}
@@ -599,7 +672,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           setBranchOpen(false);
                           setActiveOutlet(o.id);
                         }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
                           isAct ? "bg-accent text-primary font-semibold" : "text-foreground hover:bg-muted"
                         }`}
                       >
@@ -619,39 +692,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
 
             {/* Active Dual-Currency FX Pill */}
-            <div className="tabular-nums hidden items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-1 text-xs font-semibold text-muted-foreground md:inline-flex">
+            <div className="tabular-nums hidden h-10 items-center gap-1 rounded-full border border-success/25 bg-success-soft/70 px-3.5 text-xs font-semibold text-success 2xl:inline-flex">
               <span>$1 =</span>
-              <span className="text-foreground">{formatKHR(fxRate)}</span>
+              <span>{formatKHR(fxRate)}</span>
             </div>
 
-            {/* EN / KM Bilingual Switcher */}
-            <div className="inline-flex rounded-full border border-border bg-muted/60 p-0.5 text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setLocale("en")}
-                className={`rounded-full px-2.5 py-1 transition-colors ${
-                  locale === "en" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                EN
-              </button>
-              <button
-                type="button"
-                onClick={() => setLocale("km")}
-                className={`khmer-safe rounded-full px-2.5 py-1 transition-colors ${
-                  locale === "km" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                ខ្មែរ
-              </button>
+            {/* Trading day */}
+            <div data-tip={tr("Trading day")} className={`${CONTROL} tabular-nums hidden items-center gap-2 px-3 text-xs font-semibold text-foreground 2xl:flex`}>
+              <CalendarDays className="size-3.5 text-muted-foreground" />
+              {tradingDay}
             </div>
+
+            <LanguageMenu className="hidden sm:block" />
 
             {/* Notifications Dropdown */}
             <div ref={notifRef} className="relative">
               <button
                 type="button"
                 onClick={() => setNotifOpen((v) => !v)}
-                className="relative rounded-xl border border-border bg-card p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                aria-label={tr("Operational Alerts")}
+                aria-expanded={notifOpen}
+                className={`${CONTROL} relative grid w-10 place-items-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground`}
               >
                 <Bell className="h-4 w-4" />
                 {unreadCount > 0 ? (
@@ -661,7 +722,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 ) : null}
               </button>
               {notifOpen ? (
-                <div className="absolute right-0 mt-2 w-80 overflow-hidden rounded-2xl border border-border bg-card shadow-xl">
+                <div className={`${POPOVER} w-80 whitespace-normal sm:w-96`}>
                   <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
                     <span className="khmer-safe text-xs font-bold text-foreground">{tr("Operational Alerts")}</span>
                     {unreadCount > 0 ? (
@@ -674,7 +735,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       </button>
                     ) : null}
                   </div>
-                  <div className="max-h-80 divide-y divide-border overflow-y-auto">
+                  <div className="scrollbar-thin max-h-80 divide-y divide-border overflow-y-auto">
                     {notifications.length === 0 ? (
                       <p className="khmer-safe px-4 py-6 text-center text-xs text-muted-foreground">
                         {tr("No operational notifications")}
@@ -712,102 +773,69 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => setUserMenuOpen((v) => !v)}
-                className="flex items-center gap-2 rounded-full border border-border bg-card py-1 pl-1.5 pr-2.5 text-xs font-medium text-foreground hover:border-primary/40"
+                aria-label={tr("My Account")}
+                aria-expanded={userMenuOpen}
+                className={`${CONTROL} flex items-center gap-2 pl-1 pr-1 text-xs font-medium text-foreground transition-colors hover:bg-accent/60 xl:pr-3`}
               >
-                <div className="flex h-7 w-7 items-center justify-center rounded-full bg-accent font-bold text-primary">
+                <div className="relative grid size-8 shrink-0 place-items-center rounded-full bg-gradient-to-br from-primary to-primary/70 font-semibold text-primary-foreground">
                   {(user?.full_name || user?.login_name || "U").slice(0, 1).toUpperCase()}
+                  <span aria-hidden className="absolute -bottom-0.5 -right-0.5 size-2.5 rounded-full bg-success ring-2 ring-card" />
                 </div>
-                <span className="hidden max-w-[110px] truncate sm:inline">{user?.login_name}</span>
-                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                <span className="hidden max-w-[110px] truncate xl:inline">{user?.login_name}</span>
+                <ChevronDown className="hidden size-3.5 text-muted-foreground xl:block" />
               </button>
 
               {userMenuOpen ? (
-                <div className="absolute right-0 mt-2 w-72 rounded-2xl border border-border bg-card p-3 shadow-xl">
-                  <div className="border-b border-border pb-2.5">
-                    <p className="khmer-safe truncate text-sm font-bold text-foreground">{user?.full_name}</p>
+                <div className={`${POPOVER.replace("overflow-hidden ", "")} w-72`}>
+                  <div className="rounded-t-xl border-b border-border bg-gradient-to-br from-primary/10 via-primary/5 to-transparent px-3.5 py-3">
+                    <p className="khmer-safe truncate text-sm font-semibold text-foreground">{user?.full_name}</p>
                     <p className="truncate text-xs text-muted-foreground">{roles.join(", ")}</p>
                   </div>
-
-                  {/* Theme Light / Dark */}
-                  <div className="mt-3">
-                    <p className="khmer-safe mb-1.5 text-[11px] font-semibold uppercase text-muted-foreground">
-                      {tr("Theme")}
-                    </p>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setTheme("light")}
-                        className={`khmer-safe flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-medium ${
-                          theme === "light" ? "border-primary bg-accent text-primary" : "border-border text-muted-foreground"
-                        }`}
-                      >
-                        <Sun className="h-3.5 w-3.5" />
-                        {tr("Light")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setTheme("dark")}
-                        className={`khmer-safe flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-medium ${
-                          theme === "dark" ? "border-primary bg-accent text-primary" : "border-border text-muted-foreground"
-                        }`}
-                      >
-                        <Moon className="h-3.5 w-3.5" />
-                        {tr("Dark")}
-                      </button>
+                  <div className="space-y-2.5 px-3.5 py-3">
+                    <div className="flex items-center justify-between gap-2 sm:hidden">
+                      <span className="khmer-safe text-xs text-muted-foreground">{tr("Language")}</span>
+                      <LanguageMenu />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="khmer-safe text-xs text-muted-foreground">{tr("Theme")}</span>
+                      <div className="flex rounded-lg border border-border bg-muted/40 p-0.5">
+                        {(["light", "dark"] as const).map((m) => (
+                          <button key={m} type="button" aria-pressed={theme === m} onClick={() => setTheme(m)} className={segment(theme === m)}>
+                            {m === "light" ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
+                            {tr(m === "light" ? "Light" : "Dark")}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="khmer-safe text-xs text-muted-foreground">{tr("Accent Color")}</span>
+                      <div className="flex gap-1.5">
+                        {(Object.keys(ACCENTS) as AccentColor[]).map((a) => (
+                          <button
+                            key={a}
+                            type="button"
+                            aria-label={tr(a[0].toUpperCase() + a.slice(1))}
+                            aria-pressed={accent === a}
+                            onClick={() => setAccent(a)}
+                            className={`size-[18px] rounded-full ring-offset-2 ring-offset-popover ${accent === a ? "ring-2 ring-foreground/60" : ""}`}
+                            style={{ background: ACCENTS[a] }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="khmer-safe text-xs text-muted-foreground">{tr("Text Size")}</span>
+                      <div className="flex rounded-lg border border-border bg-muted/40 p-0.5">
+                        {(["sm", "md", "lg", "xl"] as FontScale[]).map((sc) => (
+                          <button key={sc} type="button" data-tip={tr({ sm: "Small", md: "Normal", lg: "Large", xl: "Extra large" }[sc])} aria-pressed={fontScale === sc} onClick={() => setFontScale(sc)} className={segment(fontScale === sc)}>
+                            {sc.toUpperCase()}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
 
-                  {/* Accent Swatches */}
-                  <div className="mt-3">
-                    <p className="khmer-safe mb-1.5 text-[11px] font-semibold uppercase text-muted-foreground">
-                      {tr("Accent Color")}
-                    </p>
-                    <div className="flex items-center gap-2">
-                      {(
-                        [
-                          { id: "indigo", cls: "bg-indigo-600" },
-                          { id: "emerald", cls: "bg-emerald-600" },
-                          { id: "amber", cls: "bg-amber-500" },
-                          { id: "rose", cls: "bg-rose-600" },
-                          { id: "cyan", cls: "bg-cyan-600" },
-                        ] as { id: AccentColor; cls: string }[]
-                      ).map((sw) => (
-                        <button
-                          key={sw.id}
-                          type="button"
-                          onClick={() => setAccent(sw.id)}
-                          className={`flex h-6 w-6 items-center justify-center rounded-full ${sw.cls} ${
-                            accent === sw.id ? "ring-2 ring-foreground ring-offset-2 ring-offset-card" : ""
-                          }`}
-                        >
-                          {accent === sw.id ? <Check className="h-3 w-3 text-white" /> : null}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* Text Scale */}
-                  <div className="mt-3">
-                    <p className="khmer-safe mb-1.5 text-[11px] font-semibold uppercase text-muted-foreground">
-                      {tr("Text Size")}
-                    </p>
-                    <div className="grid grid-cols-4 gap-1">
-                      {(["sm", "md", "lg", "xl"] as FontScale[]).map((sc) => (
-                        <button
-                          key={sc}
-                          type="button"
-                          onClick={() => setFontScale(sc)}
-                          className={`rounded-lg border py-1 text-xs font-semibold uppercase ${
-                            fontScale === sc ? "border-primary bg-accent text-primary" : "border-border text-muted-foreground"
-                          }`}
-                        >
-                          {sc}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="mt-3 space-y-1 border-t border-border pt-2.5">
+                  <div className="space-y-0.5 border-t border-border p-1.5">
                     <button
                       type="button"
                       onClick={toggleFullscreen}
@@ -846,7 +874,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         {/* Page Main Content */}
-        <main className="flex-1 p-4 lg:p-6">{children}</main>
+        <main className="flex-1 px-4 py-6 lg:px-8">
+          <div className="mx-auto w-full max-w-[1500px]">{children}</div>
+        </main>
+        </div>
       </div>
 
       {/* Ctrl+K Global Command Palette */}
@@ -864,7 +895,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             placeholder="Type order number (A017), SKU (MNU-LATTE), receipt, or module..."
           />
           {searchResults.length > 0 ? (
-            <div className="divide-y divide-border rounded-xl border border-border">
+            <div className="divide-y divide-border rounded-lg border border-border">
               {searchResults.map((item, idx) => (
                 <button
                   key={idx}
@@ -893,7 +924,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     setPaletteOpen(false);
                     router.push(w.href);
                   }}
-                  className="khmer-safe flex items-center gap-2 rounded-xl border border-border p-2.5 text-left text-xs font-medium text-foreground hover:bg-muted"
+                  className="khmer-safe flex items-center gap-2 rounded-lg border border-border p-2.5 text-left text-xs font-medium text-foreground hover:bg-muted"
                 >
                   <w.icon className="h-4 w-4 text-primary" />
                   {tr(w.label)}
@@ -925,7 +956,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           className="space-y-4"
         >
           {unlockErr ? (
-            <div className="rounded-xl border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">
+            <div className="rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">
               {unlockErr}
             </div>
           ) : null}

@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Database, Eye, History, Play, Plus, RefreshCw } from "lucide-react";
+import { Database, Eye, History, Plus, RefreshCw } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import {
   Badge,
@@ -18,6 +18,7 @@ import {
   Th,
   statusToTone,
 } from "@/components/ui";
+import { CHANNEL_NAMES } from "@/lib/i18n";
 import { apiFetch, formatUSD } from "@/lib/api";
 
 export interface FieldSpec {
@@ -1766,7 +1767,7 @@ export function ModuleResourceExplorer({
     if (typeof val === "string") {
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val)) {
         return (
-          <span title={val} className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+          <span data-tip={val} className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
             #{val.slice(0, 8)}
           </span>
         );
@@ -1775,7 +1776,7 @@ export function ModuleResourceExplorer({
         const dt = new Date(val);
         if (!Number.isNaN(dt.getTime())) return dt.toLocaleString();
       }
-      return val;
+      return CHANNEL_NAMES[val] ? tr(CHANNEL_NAMES[val]) : val;
     }
     if (typeof val === "object") return JSON.stringify(val);
     return String(val);
@@ -1812,7 +1813,7 @@ export function ModuleResourceExplorer({
 
       {banner ? (
         <div
-          className={`khmer-safe rounded-2xl border px-4 py-3 text-sm font-medium ${
+          className={`khmer-safe rounded-xl border px-4 py-3 text-sm font-medium ${
             banner.tone === "success"
               ? "border-success/25 bg-success-soft text-success"
               : "border-danger/25 bg-danger-soft text-danger"
@@ -1872,10 +1873,10 @@ export function ModuleResourceExplorer({
                       const raw = row[col.key];
                       if (col.isStatus) {
                         const statusText =
-                          typeof raw === "boolean" ? (raw ? "Active" : "Inactive") : String(raw ?? "—");
+                          typeof raw === "boolean" ? (/active|enabled/.test(col.key) ? (raw ? "Active" : "Inactive") : raw ? "Yes" : "No") : String(raw ?? "—");
                         return (
                           <td key={col.key} className="px-4 py-3">
-                            <Badge tone={statusToTone(statusText)} dot>
+                            <Badge tone={statusToTone(statusText)} dot={typeof raw !== "boolean" || /active|enabled/.test(col.key)}>
                               {trStatus(statusText)}
                             </Badge>
                           </td>
@@ -1907,7 +1908,6 @@ export function ModuleResourceExplorer({
                             size="xs"
                             onClick={() => startRowAction(row.id, act)}
                           >
-                            <Play className="h-3 w-3" />
                             {tr(act.label)}
                           </Button>
                         ))}
@@ -1994,7 +1994,7 @@ export function ModuleResourceExplorer({
             className="space-y-4"
           >
             {actionError ? (
-              <div className="khmer-safe rounded-xl border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">{actionError}</div>
+              <div className="khmer-safe rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger">{actionError}</div>
             ) : null}
             {actionFields(pendingAction.act).map((f) => (
               <div key={f.key}>
@@ -2045,7 +2045,7 @@ export function ModuleResourceExplorer({
                   const isBool = typeof v === "boolean";
                   const isStatusField = ["status", "state", "state_code", "outcome"].includes(k);
                   return (
-                    <div key={k} className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
+                    <div key={k} className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5">
                       <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
                         {humanKey}
                       </p>
@@ -2081,7 +2081,7 @@ export function ModuleResourceExplorer({
               ) : (
                 <div className="max-h-48 space-y-1.5 overflow-y-auto">
                   {historyEvents.map((ev) => (
-                    <div key={ev.id} className="rounded-xl border border-border p-2.5 text-xs">
+                    <div key={ev.id} className="rounded-lg border border-border p-2.5 text-xs">
                       <div className="flex items-center justify-between">
                         <Badge tone="primary">{String(ev.action_code || "").replace(/_/g, " ")}</Badge>
                         <span className="tabular-nums text-muted-foreground">
